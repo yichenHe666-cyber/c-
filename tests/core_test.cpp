@@ -1,0 +1,273 @@
+// 业务层单元测试（无需界面）：JSON、文档、命令、校验、导出、统计。
+#include <cstdio>
+#include <filesystem>
+#include <functional>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "../src/AnnotationDocument.h"
+#include "../src/AnnotationStatistics.h"
+#include "../src/BlockDetector.h"
+#include "../src/Commands.h"
+#include "../src/FeedbackValidator.h"
+#include "../src/ImageResource.h"
+#include "../src/Json.h"
+#include "../src/Serialization.h"
+#include "../src/TextUtil.h"
+
+static int g_failed = 0;
+static int g_passed = 0;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (cond) {                                                          \
+            ++g_passed;                                                      \
+        } else {                                                             \
+            ++g_failed;                                                      \
+            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);      \
+        }                                                                    \
+    } while (0)
+
+template <typename F>
+static bool throws(F f) {
+    try {
+        f();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+static void testJson() {
+    const JsonValue v = JsonValue::parse(R"({"a":[1,2.5,true,null],"s":"\u4e2d\ud83d\ude00\n","o":{}})");
+    CHECK(v.get("a").size() == 4);
+    CHECK(v.get("a").at(1).asNumber() == 2.5);
+    CHECK(v.get("a").at(2).asBool());
+    CHECK(v.get("a").at(3).isNull());
+    CHECK(v.get("s").asString() == "\xE4\xB8\xAD\xF0\x9F\x98\x80\n");
+    CHECK(v.get("o").isObject());
+    const JsonValue round = JsonValue::parse(v.dump());
+    CHECK(round.dump(0) == v.dump(0));
+    CHECK(throws([] { JsonValue::parse("{\"a\":}"); }));
+    CHECK(throws([] { JsonValue::parse("[1,2"); }));
+    CHECK(throws([] { JsonValue::parse("\"\\ud800\""); }));
+    CHECK(throws([] { JsonValue::parse(std::string(1000, '[')); }));
+    CHECK(JsonValue(3.0).dump() == "3");
+}
+
+static void testDocumentAndCommands() {
+    AnnotationDocument doc;
+    CHECK(throws([&] { doc.insert(0, std::make_unique<GlobalAnnotation>(1)); }));  // 无画布
+    doc.reset(SizeI{800, 600}, L"");
+    CommandHistory history;
+
+    history.execute(std::make_unique<AddAnnotationCommand>(
+                        std::make_unique<PointAnnotation>(doc.allocateId(), PointI{10, 20}, L"按钮颜色改深")),
+                    doc);
+    history.execute(std::make_unique<AddAnnotationCommand>(
+                        std::make_unique<RegionAnnotation>(doc.allocateId(), RectI{100, 100, 200, 150}, L"标题放大")),
+                    doc);
+    CHECK(doc.count() == 2);
+    CHECK(doc.at(1)->number() == 2);
+    CHECK(doc.hitTest(PointI{150, 120}, 0) == doc.at(1));
+    CHECK(doc.hitTest(PointI{12, 22}, 0) == doc.at(0));
+
+    // 大爆炸：移动目标位置
+    auto* region = static_cast<RegionAnnotation*>(doc.at(1));
+    auto before = region->clone();
+    region->moveTarget(50, 30, doc.canvas());
+    CHECK(region->isMoved());
+    history.record(std::make_unique<ModifyAnnotationCommand>(std::move(before), region->clone(), L"移动"));
+    history.undo(doc);
+    CHECK(!static_cast<RegionAnnotation*>(doc.at(1))->isMoved());
+    history.redo(doc);
+    CHECK(static_cast<RegionAnnotation*>(doc.at(1))->target().x1 == 150);
+
+    // 移动不能越过画布
+    region = static_cast<RegionAnnotation*>(doc.at(1));
+    region->moveTarget(5000, 5000, doc.canvas());
+    CHECK(region->target().x2 == 800 && region->target().y2 == 600);
+
+    // 缩放保持最小尺寸
+    region->resizeTarget(RegionAnnotation::Handle::BottomRight, PointI{0, 0}, doc.canvas());
+    CHECK(region->target().width() == RegionAnnotation::kMinSize);
+
+    // 删除并撤销回到原位置
+    const int firstId = doc.at(0)->id();
+    history.execute(std::make_unique<DeleteAnnotationCommand>(firstId), doc);
+    CHECK(doc.count() == 1);
+    history.undo(doc);
+    CHECK(doc.count() == 2 && doc.at(0)->id() == firstId);
+
+    history.execute(std::make_unique<ClearAllCommand>(), doc);
+    CHECK(doc.empty());
+    history.undo(doc);
+    CHECK(doc.count() == 2);
+
+    // 历史深度有上限
+    for (int i = 0; i < 400; ++i) {
+        history.execute(std::make_unique<AddAnnotationCommand>(std::make_unique<GlobalAnnotation>(doc.allocateId())),
+                        doc);
+    }
+    CHECK(history.undoDepth() == CommandHistory::kMaxDepth);
+
+    // 数量上限
+    while (doc.count() < static_cast<size_t>(AnnotationDocument::kMaxAnnotations)) {
+        doc.insert(doc.count(), std::make_unique<GlobalAnnotation>(doc.allocateId(), L"x"));
+    }
+    CHECK(throws([&] { doc.insert(0, std::make_unique<GlobalAnnotation>(doc.allocateId())); }));
+}
+
+static void testValidatorAndExport() {
+    AnnotationDocument doc;
+    doc.reset(SizeI{400, 300}, L"");
+    FeedbackValidator validator;
+    CHECK(FeedbackValidator::hasErrors(validator.validate(doc)));  // 没有批注
+
+    doc.insert(0, std::make_unique<PointAnnotation>(doc.allocateId(), PointI{5, 5}, L"   "));
+    CHECK(FeedbackValidator::hasErrors(validator.validate(doc)));  // 空意见
+    doc.at(0)->setComment(L"把这里改成圆角");
+    CHECK(!FeedbackValidator::hasErrors(validator.validate(doc)));
+
+    doc.insert(1, std::make_unique<RegionAnnotation>(doc.allocateId(), RectI{10, 10, 110, 110}, L"卡片"));
+    doc.insert(2, std::make_unique<RegionAnnotation>(doc.allocateId(), RectI{12, 12, 110, 110}, L"卡片2"));
+    doc.insert(3, std::make_unique<GlobalAnnotation>(doc.allocateId(), L"整体配色更柔和"));
+    const auto issues = validator.validate(doc);
+    CHECK(!FeedbackValidator::hasErrors(issues));
+    CHECK(issues.size() == 1);  // 重复框选警告
+
+    auto* r = static_cast<RegionAnnotation*>(doc.at(1));
+    r->setGeometry(r->source(), RectI{200, 100, 400, 300});
+    const JsonValue fb = FeedbackExporter().build(doc, L"shot.png");
+    CHECK(fb.get("schemaVersion").asString() == "feedback-minimal-4");
+    CHECK(fb.get("objects").size() == 4);
+    CHECK(fb.get("objects").at(0).get("kind").asString() == "global");
+    const JsonValue& moved = fb.get("objects").at(2);
+    CHECK(moved.get("movement").get("dx").asInt() == 190);
+    CHECK(moved.get("movement").get("scaleX").asNumber() == 2.0);
+    CHECK(!fb.get("objects").at(3).has("movement"));
+
+    // 项目往返
+    ProjectSerializer ser;
+    const std::string saved = ser.save(doc);
+    auto loaded = ser.load(saved, L"");
+    AnnotationDocument doc2;
+    ser.apply(loaded, doc2);
+    CHECK(doc2.count() == doc.count());
+    CHECK(!doc2.isDirty());
+    CHECK(static_cast<RegionAnnotation*>(doc2.at(1))->target() == RectI(200, 100, 400, 300));
+    CHECK(doc2.at(0)->comment() == L"把这里改成圆角");
+    CHECK(throws([&] { ser.load("{\"format\":\"other\"}", L""); }));
+}
+
+static void testStatistics() {
+    CHECK(AnnotationStatistics::unionArea({RectI{0, 0, 10, 10}, RectI{5, 5, 15, 15}}) == 175);
+    CHECK(AnnotationStatistics::unionArea({RectI{0, 0, 10, 10}, RectI{0, 0, 10, 10}}) == 100);
+    CHECK(AnnotationStatistics::unionArea({}) == 0);
+    AnnotationDocument doc;
+    doc.reset(SizeI{100, 100}, L"");
+    doc.insert(0, std::make_unique<RegionAnnotation>(doc.allocateId(), RectI{0, 0, 50, 50}, L"a"));
+    doc.insert(1, std::make_unique<PointAnnotation>(doc.allocateId(), PointI{1, 1}));
+    AnnotationStatistics stats(doc);
+    CHECK(stats.regionCount() == 1 && stats.pointCount() == 1 && stats.emptyCommentCount() == 1);
+    CHECK(stats.coverageRatio() == 0.25);
+}
+
+static void testBlockDetectorAndPreview() {
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    CHECK(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
+    {
+        ImageResource img;
+        img.createSample(SizeI{1120, 760});
+        CHECK(img.isLoaded());
+        CHECK(img.size().width == 1120 && img.size().height == 760);
+
+        const auto blocks = BlockDetector().detect(img.bitmap());
+        CHECK(!blocks.empty());
+        // 示例图横幅位于 (220, 85) - (1100, 245)，点击其内部应能识别出包含该点的区块
+        const RectI* hitBanner = BlockDetector::hitSmallest(blocks, PointI{400, 160});
+        CHECK(hitBanner != nullptr);
+
+        AnnotationDocument doc;
+        doc.reset(img.size(), L"");
+        doc.insert(0, std::make_unique<PointAnnotation>(doc.allocateId(), PointI{100, 40}, L"点批注"));
+        auto region = std::make_unique<RegionAnnotation>(doc.allocateId(), RectI{220, 85, 500, 245}, L"横幅右移");
+        region->moveTarget(80, 30, doc.canvas());
+        doc.insert(1, std::move(region));
+
+        const std::wstring tmpPng = L"build/test_preview_out.png";
+        img.saveAnnotatedPreviewPng(tmpPng, doc);
+        CHECK(std::filesystem::exists(tmpPng));
+        ImageResource reloaded;
+        reloaded.loadFromFile(tmpPng);
+        CHECK(reloaded.size().width == 1120 && reloaded.size().height == 760);
+        std::error_code ec;
+        std::filesystem::remove(tmpPng, ec);
+    }
+    Gdiplus::GdiplusShutdown(token);
+}
+
+static void testStressOperations() {
+    AnnotationDocument doc;
+    doc.reset(SizeI{1200, 900}, L"");
+    CommandHistory history;
+    std::mt19937 rng(20261116);
+
+    for (int step = 0; step < 3000; ++step) {
+        const int op = rng() % 10;
+        if (op <= 2 && doc.count() < 200) {
+            const int x = static_cast<int>(rng() % 1150);
+            const int y = static_cast<int>(rng() % 850);
+            if (op == 0) {
+                history.execute(std::make_unique<AddAnnotationCommand>(
+                                    std::make_unique<PointAnnotation>(doc.allocateId(), PointI{x, y}, L"测试意见")),
+                                doc);
+            } else if (op == 1) {
+                const int w = 10 + static_cast<int>(rng() % 150);
+                const int h = 10 + static_cast<int>(rng() % 120);
+                history.execute(std::make_unique<AddAnnotationCommand>(std::make_unique<RegionAnnotation>(
+                                    doc.allocateId(), RectI{x, y, std::min(1200, x + w), std::min(900, y + h)}, L"框")),
+                                doc);
+            } else {
+                history.execute(std::make_unique<AddAnnotationCommand>(
+                                    std::make_unique<GlobalAnnotation>(doc.allocateId(), L"全局")),
+                                doc);
+            }
+        } else if (op <= 4 && !doc.empty()) {
+            const size_t idx = rng() % doc.count();
+            Annotation* a = doc.at(idx);
+            auto before = a->clone();
+            a->translate(static_cast<int>(rng() % 41) - 20, static_cast<int>(rng() % 41) - 20, doc.canvas());
+            history.record(std::make_unique<ModifyAnnotationCommand>(std::move(before), a->clone(), L"移动"));
+            doc.notifyChanged();
+        } else if (op == 5 && !doc.empty()) {
+            const size_t idx = rng() % doc.count();
+            history.execute(std::make_unique<DeleteAnnotationCommand>(doc.at(idx)->id()), doc);
+        } else if (op == 6) {
+            history.undo(doc);
+        } else if (op == 7) {
+            history.redo(doc);
+        } else if (op == 8) {
+            FeedbackValidator().validate(doc);
+            AnnotationStatistics stats(doc);
+            (void)stats.coverageRatio();
+        } else if (!doc.empty()) {
+            const JsonValue fb = FeedbackExporter().build(doc, L"s.png");
+            CHECK(fb.get("objects").size() == doc.count());
+        }
+    }
+    CHECK(history.undoDepth() <= CommandHistory::kMaxDepth);
+}
+
+int main() {
+    testJson();
+    testDocumentAndCommands();
+    testValidatorAndExport();
+    testStatistics();
+    testBlockDetectorAndPreview();
+    testStressOperations();
+    std::printf("%d passed, %d failed\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

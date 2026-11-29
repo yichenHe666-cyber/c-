@@ -1,0 +1,64 @@
+// 批注文档：拥有全部批注对象，负责编号、容量限制、命中测试与修改标记。
+// 外部只能通过公有接口增删批注，保证编号和业务约束始终一致。
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "Annotation.h"
+
+class DocumentError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class AnnotationDocument {
+public:
+    static constexpr int kMaxAnnotations = 1000;  // 与反馈格式中编号上限一致
+    static constexpr int kMaxCanvasSide = 32767;  // 反馈格式坐标上限
+
+    // 打开新画布，清空所有批注。imagePath 为空表示内置示例画布。
+    void reset(SizeI canvas, std::wstring imagePath);
+
+    bool hasCanvas() const { return !canvas_.isEmpty(); }
+    SizeI canvas() const { return canvas_; }
+    const std::wstring& imagePath() const { return imagePath_; }
+    bool isSampleCanvas() const { return hasCanvas() && imagePath_.empty(); }
+
+    int allocateId() { return nextId_++; }
+    int peekNextId() const { return nextId_; }
+    void setNextId(int next);
+
+    size_t count() const { return items_.size(); }
+    bool empty() const { return items_.empty(); }
+    Annotation* at(size_t index) const { return items_.at(index).get(); }
+    Annotation* findById(int id) const;
+    int indexOf(int id) const;
+
+    // 在 index 处插入（index 超出范围时追加）。超过容量或 id 重复时抛出 DocumentError。
+    void insert(size_t index, std::unique_ptr<Annotation> annotation);
+    std::unique_ptr<Annotation> remove(int id);
+    std::vector<std::unique_ptr<Annotation>> removeAll();
+
+    // 从上到下（后添加的在上层）查找命中的有几何形状的批注。
+    Annotation* hitTest(PointI p, int tolerance) const;
+
+    // 修改通知与“未保存”标记
+    void notifyChanged();
+    bool isDirty() const { return dirty_; }
+    void markClean() { dirty_ = false; }
+    void setChangeListener(std::function<void()> listener) { listener_ = std::move(listener); }
+
+private:
+    void renumber();
+
+    SizeI canvas_;
+    std::wstring imagePath_;
+    std::vector<std::unique_ptr<Annotation>> items_;
+    int nextId_ = 1;
+    bool dirty_ = false;
+    std::function<void()> listener_;
+};
