@@ -2,6 +2,7 @@
 // 完全基于 C++ 与 GDI+ LockBits 像素数据自行实现，不依赖外部视觉库。
 #pragma once
 
+#include <memory>
 #include <vector>
 
 #include "Geometry.h"
@@ -17,4 +18,22 @@ public:
 
     // 返回包含点 p 的最小候选区块；若无命中则返回 nullptr。
     static const RectI* hitSmallest(const std::vector<RectI>& blocks, PointI p);
+
+private:
+    struct ComponentBox {
+        RectI box;
+        int pixelCount;
+    };
+
+    static std::unique_ptr<Gdiplus::Bitmap> scaleDown(Gdiplus::Bitmap* bitmap, int origW, int origH,
+                                                      int& outW, int& outH);
+    static bool buildFeatureMaps(Gdiplus::Bitmap* work, int w, int h,
+                                 std::vector<int>& quantized, std::vector<int>& edges);
+    static std::vector<int> dilateMask(const std::vector<int>& mask, int w, int h, int radiusX, int radiusY);
+    static std::vector<ComponentBox> findComponents(const std::vector<int>& labels, int w, int h, bool skipZero);
+    static RectI mapToOriginal(const RectI& r, int sampleW, int sampleH, int origW, int origH);
+    static bool isValidCandidate(const RectI& mapped, int origW, int origH);
+    static std::vector<RectI> deduplicateAndSort(std::vector<RectI>& candidates);
+    static bool compareRectArea(const RectI& a, const RectI& b);
+    static int maxChannelDiff(const unsigned char* a, const unsigned char* b);
 };

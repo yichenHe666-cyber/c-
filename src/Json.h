@@ -66,8 +66,13 @@ public:
     static JsonValue parse(const std::string& text);
 
 private:
+    int findKeyIndex(const std::string& key) const;
     void dumpTo(std::string& out, int indent, int depth) const;
     void requireType(Type expected, const char* what) const;
+
+    static void appendEscaped(std::string& out, const std::string& s);
+    static void appendNumber(std::string& out, double n);
+    static void appendIndent(std::string& out, int indent, int depth);
 
     Type type_ = Type::Null;
     bool bool_ = false;

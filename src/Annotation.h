@@ -1,7 +1,8 @@
 // 批注业务类层次。
 //
 // Annotation 是抽象基类，封装编号、意见文本等公共状态；三种批注在
-// 几何形状、命中测试、绘制方式和导出格式上各不相同，因此通过虚函数多态实现：
+// 几何形状、命中测试、绘制方式、属性描述、校验规则和导出格式上各不相同，
+// 因此通过虚函数多态实现：
 //   PointAnnotation   点批注：指向图中某个像素
 //   RegionAnnotation  框批注：框选区域，可通过“大爆炸”移动 / 缩放到目标位置
 //   GlobalAnnotation  全局意见：针对整张画面，没有几何信息
@@ -9,10 +10,13 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "Geometry.h"
 #include "Json.h"
 #include "Win32Common.h"
+
+struct ValidationIssue;
 
 enum class AnnotationKind { Point, Region, Global };
 
@@ -27,7 +31,7 @@ struct ViewTransform {
                                static_cast<Gdiplus::REAL>(p.y * scale + offsetY));
     }
     Gdiplus::RectF toScreen(const RectI& r) const {
-        const auto tl = toScreen(PointI{r.x1, r.y1});
+        const auto tl = toScreen(PointI(r.x1, r.y1));
         return Gdiplus::RectF(tl.X, tl.Y, static_cast<Gdiplus::REAL>(r.width() * scale),
                               static_cast<Gdiplus::REAL>(r.height() * scale));
     }
@@ -62,13 +66,23 @@ public:
 
     virtual AnnotationKind kind() const = 0;
     virtual std::wstring kindLabel() const = 0;
+    virtual std::wstring detailText() const = 0;
     virtual bool hasGeometry() const { return true; }
     // 在结果画布中的外接矩形（区域批注为移动后的位置）。
     virtual RectI bounds() const = 0;
     virtual bool hitTest(PointI p, int tolerance) const = 0;
     // 整体平移（结果限制在画布内）。
     virtual void translate(int dx, int dy, SizeI canvas) = 0;
+    // 大爆炸时先在原位置画出“空洞”，需要在所有批注之前绘制。
+    virtual void paintHole(const PaintContext&) const {}
     virtual void paint(const PaintContext& ctx) const = 0;
+
+    virtual bool isMoved() const { return false; }
+    virtual bool canResetMovement() const { return false; }
+    virtual void resetMovement() {}
+    virtual double displacement() const { return 0.0; }
+    virtual void validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const;
+
     // 生成 feedback-minimal-4 中的一个对象。
     virtual JsonValue toFeedback() const = 0;
     // 生成项目文件中的一条记录（可完整还原）。
@@ -86,6 +100,11 @@ protected:
     JsonValue projectBase(const char* type) const;
     void paintBadge(Gdiplus::Graphics& g, Gdiplus::PointF at, Gdiplus::Color color) const;
 
+    static JsonValue rectToJson(const RectI& r);
+    static RectI rectFromJson(const JsonValue& json);
+    static JsonValue annotationTexts(const std::wstring& comment);
+    static double round2(double v);
+
 private:
     int id_;
     int number_ = 0;
@@ -99,14 +118,16 @@ public:
     PointAnnotation(int id, PointI pos, std::wstring comment = L"");
 
     PointI position() const { return pos_; }
-    void setPosition(PointI p, SizeI canvas) { pos_ = clampPoint(p, canvas); }
+    void setPosition(PointI p, SizeI canvas) { pos_ = p.clamped(canvas); }
 
     AnnotationKind kind() const override { return AnnotationKind::Point; }
     std::wstring kindLabel() const override { return L"点"; }
+    std::wstring detailText() const override;
     RectI bounds() const override;
     bool hitTest(PointI p, int tolerance) const override;
     void translate(int dx, int dy, SizeI canvas) override;
     void paint(const PaintContext& ctx) const override;
+    void validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const override;
     JsonValue toFeedback() const override;
     JsonValue toProject() const override;
     std::unique_ptr<Annotation> clone() const override { return std::make_unique<PointAnnotation>(*this); }
@@ -127,8 +148,6 @@ public:
     const RectI& source() const { return source_; }
     const RectI& target() const { return target_; }
     void setGeometry(const RectI& source, const RectI& target);
-    bool isMoved() const { return source_ != target_; }
-    void resetMovement() { target_ = source_; }
 
     // 仅移动目标位置（大爆炸）。
     void moveTarget(int dx, int dy, SizeI canvas);
@@ -141,12 +160,19 @@ public:
 
     AnnotationKind kind() const override { return AnnotationKind::Region; }
     std::wstring kindLabel() const override { return isMoved() ? L"框·已移动" : L"框"; }
+    std::wstring detailText() const override;
     RectI bounds() const override { return target_; }
     bool hitTest(PointI p, int tolerance) const override;
     void translate(int dx, int dy, SizeI canvas) override;
+    void paintHole(const PaintContext& ctx) const override;
     void paint(const PaintContext& ctx) const override;
-    // 大爆炸时先在原位置画出“空洞”，需要在所有批注之前绘制。
-    void paintHole(const PaintContext& ctx) const;
+
+    bool isMoved() const override { return source_ != target_; }
+    bool canResetMovement() const override { return isMoved(); }
+    void resetMovement() override { target_ = source_; }
+    double displacement() const override;
+    void validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const override;
+
     JsonValue toFeedback() const override;
     JsonValue toProject() const override;
     std::unique_ptr<Annotation> clone() const override { return std::make_unique<RegionAnnotation>(*this); }
@@ -162,8 +188,9 @@ public:
 
     AnnotationKind kind() const override { return AnnotationKind::Global; }
     std::wstring kindLabel() const override { return L"全局"; }
+    std::wstring detailText() const override;
     bool hasGeometry() const override { return false; }
-    RectI bounds() const override { return RectI{}; }
+    RectI bounds() const override { return RectI(); }
     bool hitTest(PointI, int) const override { return false; }
     void translate(int, int, SizeI) override {}
     void paint(const PaintContext&) const override {}
@@ -171,6 +198,3 @@ public:
     JsonValue toProject() const override;
     std::unique_ptr<Annotation> clone() const override { return std::make_unique<GlobalAnnotation>(*this); }
 };
-
-JsonValue rectToJson(const RectI& r);
-RectI rectFromJson(const JsonValue& json);

@@ -21,6 +21,7 @@ set(CORE_SOURCES
 set(UI_SOURCES
     src/CanvasView.cpp
     src/MainWindow.cpp
+    src/Win32Helper.cpp
     src/Window.cpp
 )
 
@@ -55,7 +56,7 @@ add_executable(core_test
 )
 target_compile_definitions(core_test PRIVATE UNICODE _UNICODE NOMINMAX)
 target_link_libraries(core_test PRIVATE gdiplus gdi32 user32)
-add_test(NAME core_test COMMAND core_test)
+add_test(NAME core_test COMMAND core_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(gui_soak_test
     tests/gui_soak_test.cpp
@@ -71,4 +72,4 @@ target_link_libraries(gui_soak_test PRIVATE
     comctl32
     shell32
 )
-add_test(NAME gui_soak_test COMMAND gui_soak_test)
+add_test(NAME gui_soak_test COMMAND gui_soak_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

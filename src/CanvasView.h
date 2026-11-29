@@ -1,7 +1,6 @@
 // 画布视图：显示图片与批注，处理鼠标交互（创建、选择、拖动、大爆炸、缩放、平移）。
 #pragma once
 
-#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,15 +13,17 @@
 
 enum class Tool { Select, Point, Region, SmartRegion, Explode };
 
+class CanvasListener {
+public:
+    virtual ~CanvasListener() = default;
+    virtual void onSelectionChanged(int id) = 0;   // -1 表示取消选择
+    virtual void onAnnotationCreated(int id) = 0;  // 新建批注后让主窗口聚焦意见输入框
+    virtual void onStatusMessage(const std::wstring& message) = 0;
+    virtual void onErrorMessage(const std::wstring& message) = 0;
+};
+
 class CanvasView : public Window {
 public:
-    struct Callbacks {
-        std::function<void(int id)> selectionChanged;   // -1 表示取消选择
-        std::function<void(int id)> annotationCreated;  // 新建批注后让主窗口聚焦意见输入框
-        std::function<void(const std::wstring&)> status;
-        std::function<void(const std::wstring&)> error;
-    };
-
     static constexpr double kMinZoom = 0.05;
     static constexpr double kMaxZoom = 16.0;
 
@@ -30,13 +31,13 @@ public:
     ~CanvasView() override;
 
     bool createChild(HINSTANCE instance, HWND parent);
-    void setCallbacks(Callbacks callbacks) { callbacks_ = std::move(callbacks); }
+    void setListener(CanvasListener* listener) { listener_ = listener; }
 
     void setTool(Tool tool);
     Tool tool() const { return tool_; }
 
     int selectedId() const { return selectedId_; }
-    void select(int id);  // 不触发 selectionChanged 回调，供主窗口同步列表选择
+    void select(int id);  // 不触发 onSelectionChanged，供主窗口同步列表选择
 
     void fitToWindow();
     void zoomAt(double newScale, int screenX, int screenY);
@@ -59,19 +60,28 @@ private:
     void onButtonUp(int x, int y);
     void onKeyDown(WPARAM key);
     bool onSetCursor();
+
+    void addNewAnnotation(std::unique_ptr<Annotation> annotation);
+    void createPointAt(PointI p);
+    void createSmartRegionAt(PointI imgPt);
+    void createRegion(const RectI& rect);
+    void startSelectOrExplodeDrag(PointI imgPt);
+    void updateSmartHover(int x, int y);
     void beginEdit(Annotation* a, Drag drag);
     void commitEdit(const wchar_t* description);
     void changeSelection(int id);
+    void notifyStatus(const std::wstring& msg) const;
     void nudgeSelected(int dx, int dy);
     void reportPosition(int x, int y);
     void ensureSmartBlocks();
     int tolerance() const;
     PointI clientCenter() const;
+    static double clampDouble(double value, double minVal, double maxVal);
 
     AnnotationDocument& doc_;
     CommandHistory& history_;
     ImageResource& image_;
-    Callbacks callbacks_;
+    CanvasListener* listener_ = nullptr;
 
     Tool tool_ = Tool::Select;
     ViewTransform view_;
@@ -83,8 +93,8 @@ private:
 
     Drag drag_ = Drag::None;
     POINT dragScreen_{};
-    PointI dragImage_{};
-    PointI lastImage_{};
+    PointI dragImage_;
+    PointI lastImage_;
     RegionAnnotation::Handle handle_ = RegionAnnotation::Handle::None;
     std::unique_ptr<Annotation> before_;  // 拖动开始前的快照，用于生成撤销命令
     bool dragChanged_ = false;

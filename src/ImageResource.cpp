@@ -8,11 +8,44 @@
 
 using namespace Gdiplus;
 
+// RAII 封装系统剪贴板开关，防止提前返回或异常导致剪贴板未关闭。
+class ClipboardGuard {
+public:
+    explicit ClipboardGuard(HWND owner) : opened_(OpenClipboard(owner) != FALSE) {}
+    ~ClipboardGuard() {
+        if (opened_) {
+            CloseClipboard();
+        }
+    }
+    ClipboardGuard(const ClipboardGuard&) = delete;
+    ClipboardGuard& operator=(const ClipboardGuard&) = delete;
+
+    bool isOpen() const { return opened_; }
+
+private:
+    bool opened_ = false;
+};
+
 SizeI ImageResource::size() const {
     if (!bitmap_) {
-        return SizeI{};
+        return SizeI();
     }
-    return SizeI{static_cast<int>(bitmap_->GetWidth()), static_cast<int>(bitmap_->GetHeight())};
+    return SizeI(static_cast<int>(bitmap_->GetWidth()), static_cast<int>(bitmap_->GetHeight()));
+}
+
+std::unique_ptr<Bitmap> ImageResource::cloneBitmap(Bitmap* source, const char* sizeErr, const char* memErr) {
+    const UINT w = source->GetWidth();
+    const UINT h = source->GetHeight();
+    if (w == 0 || h == 0 || w > 32767 || h > 32767) {
+        throw std::runtime_error(sizeErr);
+    }
+    auto copy = std::make_unique<Bitmap>(static_cast<INT>(w), static_cast<INT>(h), PixelFormat32bppPARGB);
+    if (copy->GetLastStatus() != Ok) {
+        throw std::runtime_error(memErr);
+    }
+    Graphics g(copy.get());
+    g.DrawImage(source, 0, 0, static_cast<INT>(w), static_cast<INT>(h));
+    return copy;
 }
 
 void ImageResource::loadFromFile(const std::wstring& path) {
@@ -20,20 +53,23 @@ void ImageResource::loadFromFile(const std::wstring& path) {
     if (!source || source->GetLastStatus() != Ok) {
         throw std::runtime_error("无法读取图片（支持 PNG / JPG / BMP / GIF）");
     }
-    const UINT w = source->GetWidth();
-    const UINT h = source->GetHeight();
-    if (w == 0 || h == 0 || w > 32767 || h > 32767) {
-        throw std::runtime_error("图片尺寸超出支持范围（边长 1~32767 像素）");
+    bitmap_ = cloneBitmap(source.get(), "图片尺寸超出支持范围（边长 1~32767 像素）", "内存不足，无法打开该图片");
+}
+
+void ImageResource::loadFromClipboard(HWND owner) {
+    ClipboardGuard guard(owner);
+    if (!guard.isOpen()) {
+        throw std::runtime_error("无法打开系统剪贴板");
     }
-    auto copy = std::make_unique<Bitmap>(static_cast<INT>(w), static_cast<INT>(h), PixelFormat32bppPARGB);
-    if (copy->GetLastStatus() != Ok) {
-        throw std::runtime_error("内存不足，无法打开该图片");
+    HANDLE hBmp = GetClipboardData(CF_BITMAP);
+    if (hBmp == nullptr) {
+        throw std::runtime_error("剪贴板中没有图片");
     }
-    {
-        Graphics g(copy.get());
-        g.DrawImage(source.get(), 0, 0, static_cast<INT>(w), static_cast<INT>(h));
+    std::unique_ptr<Bitmap> source(Bitmap::FromHBITMAP(static_cast<HBITMAP>(hBmp), nullptr));
+    if (!source || source->GetLastStatus() != Ok) {
+        throw std::runtime_error("无法解析剪贴板图片");
     }
-    bitmap_ = std::move(copy);
+    bitmap_ = cloneBitmap(source.get(), "剪贴板图片尺寸超出支持范围", "内存不足，无法粘贴该图片");
 }
 
 void ImageResource::createSample(SizeI size) {
@@ -126,55 +162,21 @@ bool ImageResource::findEncoder(const wchar_t* mimeType, CLSID& out) {
     return false;
 }
 
-void ImageResource::savePng(const std::wstring& path) const {
-    if (!bitmap_) {
-        throw std::runtime_error("没有可保存的图片");
-    }
+void ImageResource::saveBitmapAsPng(Bitmap* bmp, const std::wstring& path, const char* errPrefix) {
     CLSID png{};
     if (!findEncoder(L"image/png", png)) {
         throw std::runtime_error("系统缺少 PNG 编码器");
     }
-    if (bitmap_->Save(path.c_str(), &png, nullptr) != Ok) {
-        throw std::runtime_error("保存图片失败：" + text::toUtf8(path));
+    if (bmp->Save(path.c_str(), &png, nullptr) != Ok) {
+        throw std::runtime_error(std::string(errPrefix) + TextUtil::toUtf8(path));
     }
 }
 
-void ImageResource::loadFromClipboard(HWND owner) {
-    struct ClipboardGuard {
-        bool opened = false;
-        explicit ClipboardGuard(HWND w) : opened(OpenClipboard(w) != FALSE) {}
-        ~ClipboardGuard() {
-            if (opened) {
-                CloseClipboard();
-            }
-        }
-    } guard(owner);
-
-    if (!guard.opened) {
-        throw std::runtime_error("无法打开系统剪贴板");
+void ImageResource::savePng(const std::wstring& path) const {
+    if (!bitmap_) {
+        throw std::runtime_error("没有可保存的图片");
     }
-    HANDLE hBmp = GetClipboardData(CF_BITMAP);
-    if (hBmp == nullptr) {
-        throw std::runtime_error("剪贴板中没有图片");
-    }
-    std::unique_ptr<Bitmap> source(Bitmap::FromHBITMAP(static_cast<HBITMAP>(hBmp), nullptr));
-    if (!source || source->GetLastStatus() != Ok) {
-        throw std::runtime_error("无法解析剪贴板图片");
-    }
-    const UINT w = source->GetWidth();
-    const UINT h = source->GetHeight();
-    if (w == 0 || h == 0 || w > 32767 || h > 32767) {
-        throw std::runtime_error("剪贴板图片尺寸超出支持范围");
-    }
-    auto copy = std::make_unique<Bitmap>(static_cast<INT>(w), static_cast<INT>(h), PixelFormat32bppPARGB);
-    if (copy->GetLastStatus() != Ok) {
-        throw std::runtime_error("内存不足，无法粘贴该图片");
-    }
-    {
-        Graphics g(copy.get());
-        g.DrawImage(source.get(), 0, 0, static_cast<INT>(w), static_cast<INT>(h));
-    }
-    bitmap_ = std::move(copy);
+    saveBitmapAsPng(bitmap_.get(), path, "保存图片失败：");
 }
 
 void ImageResource::saveAnnotatedPreviewPng(const std::wstring& path, const AnnotationDocument& doc) const {
@@ -194,25 +196,7 @@ void ImageResource::saveAnnotatedPreviewPng(const std::wstring& path, const Anno
         g.SetTextRenderingHint(TextRenderingHintAntiAlias);
 
         const ViewTransform identity{1.0, 0.0, 0.0};
-        for (size_t i = 0; i < doc.count(); ++i) {
-            if (const auto* r = dynamic_cast<const RegionAnnotation*>(doc.at(i))) {
-                r->paintHole(PaintContext{g, identity, bitmap_.get(), false});
-            }
-        }
-        for (AnnotationKind pass : {AnnotationKind::Region, AnnotationKind::Point}) {
-            for (size_t i = 0; i < doc.count(); ++i) {
-                const Annotation* a = doc.at(i);
-                if (a->kind() == pass) {
-                    a->paint(PaintContext{g, identity, bitmap_.get(), false});
-                }
-            }
-        }
+        doc.render(g, identity, bitmap_.get(), -1);
     }
-    CLSID png{};
-    if (!findEncoder(L"image/png", png)) {
-        throw std::runtime_error("系统缺少 PNG 编码器");
-    }
-    if (canvas->Save(path.c_str(), &png, nullptr) != Ok) {
-        throw std::runtime_error("保存预览图失败：" + text::toUtf8(path));
-    }
+    saveBitmapAsPng(canvas.get(), path, "保存预览图失败：");
 }

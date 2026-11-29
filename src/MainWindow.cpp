@@ -1,24 +1,16 @@
 #include "MainWindow.h"
 
 #include <commctrl.h>
-#include <commdlg.h>
 #include <shellapi.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <vector>
 
 #include "AnnotationStatistics.h"
 #include "FeedbackValidator.h"
 #include "Serialization.h"
 #include "TextUtil.h"
-
-namespace {
-constexpr wchar_t kMainClassName[] = L"EditHereLiteMainWindow";
-constexpr int kPanelWidth = 336;
-constexpr int kMargin = 10;
-}  // namespace
+#include "Win32Helper.h"
 
 MainWindow::MainWindow() : canvas_(doc_, history_, image_) {}
 
@@ -39,7 +31,8 @@ MainWindow::~MainWindow() {
 
 bool MainWindow::createMain(HINSTANCE instance, int cmdShow) {
     instance_ = instance;
-    if (!registerClass(instance, kMainClassName, reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1),
+    const wchar_t* className = L"EditHereLiteMainWindow";
+    if (!registerClass(instance, className, reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1),
                        LoadCursorW(nullptr, IDC_ARROW))) {
         return false;
     }
@@ -52,7 +45,7 @@ bool MainWindow::createMain(HINSTANCE instance, int cmdShow) {
     const int initX = std::max(0, (screenW - initW) / 2);
     const int initY = std::max(0, (screenH - initH) / 2);
 
-    if (create(instance, kMainClassName, L"EditHere Lite (C++ 原生图形版)",
+    if (create(instance, className, L"EditHere Lite (C++ 原生图形版)",
                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, initX, initY, initW, initH, nullptr, menuBar_) == nullptr) {
         return false;
     }
@@ -139,6 +132,20 @@ void MainWindow::createMenus() {
     AppendMenuW(menuBar_, MF_POPUP, reinterpret_cast<UINT_PTR>(helpMenu), L"帮助(&H)");
 }
 
+HWND MainWindow::createLabel(const wchar_t* text, bool bold) {
+    HWND h = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd(), nullptr, instance_,
+                             nullptr);
+    SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(bold ? boldFont_ : uiFont_), TRUE);
+    return h;
+}
+
+HWND MainWindow::createButton(const wchar_t* text, WORD id) {
+    HWND h = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 10, 10,
+                             hwnd(), reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), instance_, nullptr);
+    SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+    return h;
+}
+
 void MainWindow::createControls(HINSTANCE instance) {
     uiFont_ = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
@@ -146,74 +153,36 @@ void MainWindow::createControls(HINSTANCE instance) {
                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
 
     canvas_.createChild(instance, hwnd());
-    canvas_.setCallbacks({
-        [this](int id) {
-            commitCommentEdit();
-            syncSelectionPanel();
-            for (int i = 0; i < static_cast<int>(doc_.count()); ++i) {
-                if (static_cast<int>(SendMessageW(listBox_, LB_GETITEMDATA, i, 0)) == id) {
-                    updatingUi_ = true;
-                    SendMessageW(listBox_, LB_SETCURSEL, i, 0);
-                    updatingUi_ = false;
-                    break;
-                }
-            }
-            if (id < 0) {
-                updatingUi_ = true;
-                SendMessageW(listBox_, LB_SETCURSEL, -1, 0);
-                updatingUi_ = false;
-            }
-        },
-        [this](int) {
-            syncSelectionPanel();
-            SetFocus(commentEdit_);
-        },
-        [this](const std::wstring& s) { setStatus(s); },
-        [this](const std::wstring& e) { showError(L"操作错误", e); },
-    });
+    canvas_.setListener(this);
+    doc_.setObserver(this);
 
-    doc_.setChangeListener([this]() { syncUiFromDocument(); });
+    lblTools_ = createLabel(L"工具模式", true);
+    btnToolSelect_ = createButton(L"选择 [1]", ID_TOOL_SELECT);
+    btnToolPoint_ = createButton(L"点批注 [2]", ID_TOOL_POINT);
+    btnToolRegion_ = createButton(L"框批注 [3]", ID_TOOL_REGION);
+    btnToolSmart_ = createButton(L"智能选块 [4]", ID_TOOL_SMART);
+    btnToolExplode_ = createButton(L"大爆炸 [5]", ID_TOOL_EXPLODE);
 
-    auto mkLabel = [&](const wchar_t* text, bool bold = false) {
-        HWND h = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd(), nullptr, instance,
-                                 nullptr);
-        SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(bold ? boldFont_ : uiFont_), TRUE);
-        return h;
-    };
-    auto mkBtn = [&](const wchar_t* text, WORD id) {
-        HWND h = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 10, 10,
-                                 hwnd(), reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), instance, nullptr);
-        SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
-        return h;
-    };
+    btnFit_ = createButton(L"适应", ID_VIEW_FIT);
+    btnZoomIn_ = createButton(L"放大", ID_VIEW_ZOOM_IN);
+    btnZoomOut_ = createButton(L"缩小", ID_VIEW_ZOOM_OUT);
+    btnUndo_ = createButton(L"撤销", ID_EDIT_UNDO);
+    btnRedo_ = createButton(L"重做", ID_EDIT_REDO);
 
-    lblTools_ = mkLabel(L"工具模式", true);
-    btnToolSelect_ = mkBtn(L"选择 [1]", ID_TOOL_SELECT);
-    btnToolPoint_ = mkBtn(L"点批注 [2]", ID_TOOL_POINT);
-    btnToolRegion_ = mkBtn(L"框批注 [3]", ID_TOOL_REGION);
-    btnToolSmart_ = mkBtn(L"智能选块 [4]", ID_TOOL_SMART);
-    btnToolExplode_ = mkBtn(L"大爆炸 [5]", ID_TOOL_EXPLODE);
+    btnAddGlobal_ = createButton(L"全局意见", ID_EDIT_ADD_GLOBAL);
+    btnDelete_ = createButton(L"删除", ID_EDIT_DELETE);
+    btnResetMove_ = createButton(L"复原位移", ID_EDIT_RESET_MOVE);
+    btnClear_ = createButton(L"清空", ID_EDIT_CLEAR_ALL);
 
-    btnFit_ = mkBtn(L"适应", ID_VIEW_FIT);
-    btnZoomIn_ = mkBtn(L"放大", ID_VIEW_ZOOM_IN);
-    btnZoomOut_ = mkBtn(L"缩小", ID_VIEW_ZOOM_OUT);
-    btnUndo_ = mkBtn(L"撤销", ID_EDIT_UNDO);
-    btnRedo_ = mkBtn(L"重做", ID_EDIT_REDO);
-
-    btnAddGlobal_ = mkBtn(L"全局意见", ID_EDIT_ADD_GLOBAL);
-    btnDelete_ = mkBtn(L"删除", ID_EDIT_DELETE);
-    btnResetMove_ = mkBtn(L"复原位移", ID_EDIT_RESET_MOVE);
-    btnClear_ = mkBtn(L"清空", ID_EDIT_CLEAR_ALL);
-
-    lblList_ = mkLabel(L"批注列表 (0)", true);
+    lblList_ = createLabel(L"批注列表 (0)", true);
     listBox_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                                0, 0, 10, 10, hwnd(), reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_CTRL_LIST)),
                                instance, nullptr);
     SendMessageW(listBox_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
 
-    lblDetail_ = mkLabel(L"未选中批注");
-    lblComment_ = mkLabel(L"修改意见（Ctrl+Enter 确认）", true);
+    lblDetail_ = createLabel(L"未选中批注");
+    lblComment_ = createLabel(L"修改意见（Ctrl+Enter 确认）", true);
     commentEdit_ = CreateWindowExW(
         WS_EX_CLIENTEDGE, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 0, 0, 10, 10,
@@ -222,18 +191,33 @@ void MainWindow::createControls(HINSTANCE instance) {
     SendMessageW(commentEdit_, EM_SETLIMITTEXT, Annotation::kMaxCommentLength, 0);
     EnableWindow(commentEdit_, FALSE);
 
-    btnSaveComment_ = mkBtn(L"保存意见", ID_ACTION_SAVE_COMMENT);
-    btnValidate_ = mkBtn(L"规则校验", ID_ANALYZE_VALIDATE);
-    btnStats_ = mkBtn(L"统计报告", ID_ANALYZE_STATS);
+    btnSaveComment_ = createButton(L"保存意见", ID_ACTION_SAVE_COMMENT);
+    btnValidate_ = createButton(L"规则校验", ID_ANALYZE_VALIDATE);
+    btnStats_ = createButton(L"统计报告", ID_ANALYZE_STATS);
 
-    btnCopyJson_ = mkBtn(L"复制 JSON", ID_FILE_COPY_JSON);
-    btnExportJson_ = mkBtn(L"导出 JSON", ID_FILE_EXPORT_JSON);
-    btnSaveProj_ = mkBtn(L"保存项目", ID_FILE_SAVE_PROJECT);
+    btnCopyJson_ = createButton(L"复制 JSON", ID_FILE_COPY_JSON);
+    btnExportJson_ = createButton(L"导出 JSON", ID_FILE_EXPORT_JSON);
+    btnSaveProj_ = createButton(L"保存项目", ID_FILE_SAVE_PROJECT);
 
     statusBar_ = CreateWindowExW(0, STATUSCLASSNAMEW, nullptr, WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP, 0, 0, 0, 0,
                                  hwnd(), nullptr, instance, nullptr);
     SendMessageW(statusBar_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
     syncToolButtons();
+}
+
+void MainWindow::layoutRow(const std::vector<HWND>& controls, int x, int& y, int width, int height, int gap) {
+    const int n = static_cast<int>(controls.size());
+    if (n <= 0) {
+        return;
+    }
+    const int cellW = (width - gap * (n - 1)) / n;
+    int curX = x;
+    for (int i = 0; i < n; ++i) {
+        const int w = (i == n - 1) ? (x + width - curX) : cellW;
+        MoveWindow(controls[static_cast<size_t>(i)], curX, y, w, height, TRUE);
+        curX += w + gap;
+    }
+    y += height + gap;
 }
 
 void MainWindow::layoutControls(int width, int height) {
@@ -260,26 +244,12 @@ void MainWindow::layoutControls(int width, int height) {
     const int lblH = 20;
     int y = kMargin;
 
-    auto placeRow = [&](std::initializer_list<HWND> controls, int h) {
-        const int n = static_cast<int>(controls.size());
-        const int cellW = (pw - gap * (n - 1)) / n;
-        int x = px;
-        int idx = 0;
-        for (HWND c : controls) {
-            const int w = (idx == n - 1) ? (px + pw - x) : cellW;
-            MoveWindow(c, x, y, w, h, TRUE);
-            x += w + gap;
-            ++idx;
-        }
-        y += h + gap;
-    };
-
     MoveWindow(lblTools_, px, y, pw, lblH, TRUE);
     y += lblH + 4;
-    placeRow({btnToolSelect_, btnToolPoint_, btnToolRegion_}, btnH);
-    placeRow({btnToolSmart_, btnToolExplode_}, btnH);
-    placeRow({btnFit_, btnZoomIn_, btnZoomOut_, btnUndo_, btnRedo_}, btnH);
-    placeRow({btnAddGlobal_, btnDelete_, btnResetMove_, btnClear_}, btnH);
+    layoutRow({btnToolSelect_, btnToolPoint_, btnToolRegion_}, px, y, pw, btnH, gap);
+    layoutRow({btnToolSmart_, btnToolExplode_}, px, y, pw, btnH, gap);
+    layoutRow({btnFit_, btnZoomIn_, btnZoomOut_, btnUndo_, btnRedo_}, px, y, pw, btnH, gap);
+    layoutRow({btnAddGlobal_, btnDelete_, btnResetMove_, btnClear_}, px, y, pw, btnH, gap);
 
     // 底部区域从下往上计算，中间弹性空间全部给批注列表。
     const int bottomFixed = (btnH + gap) * 2 + 104 + gap + lblH + 4 + 38 + gap;
@@ -298,8 +268,51 @@ void MainWindow::layoutControls(int width, int height) {
     MoveWindow(commentEdit_, px, y, pw, 104, TRUE);
     y += 104 + gap;
 
-    placeRow({btnSaveComment_, btnValidate_, btnStats_}, btnH);
-    placeRow({btnCopyJson_, btnExportJson_, btnSaveProj_}, btnH);
+    layoutRow({btnSaveComment_, btnValidate_, btnStats_}, px, y, pw, btnH, gap);
+    layoutRow({btnCopyJson_, btnExportJson_, btnSaveProj_}, px, y, pw, btnH, gap);
+}
+
+// ------------------------------------------------------------------ 观察者接口
+
+void MainWindow::onDocumentChanged() {
+    syncUiFromDocument();
+}
+
+void MainWindow::onSelectionChanged(int id) {
+    commitCommentEdit();
+    syncSelectionPanel();
+    selectListById(id);
+}
+
+void MainWindow::onAnnotationCreated(int) {
+    syncSelectionPanel();
+    SetFocus(commentEdit_);
+}
+
+void MainWindow::onStatusMessage(const std::wstring& message) {
+    setStatus(message);
+}
+
+void MainWindow::onErrorMessage(const std::wstring& message) {
+    showError(L"操作错误", message);
+}
+
+// ------------------------------------------------------------------ 界面同步
+
+void MainWindow::selectListById(int id) {
+    updatingUi_ = true;
+    int foundIndex = -1;
+    if (id >= 0) {
+        const int count = static_cast<int>(SendMessageW(listBox_, LB_GETCOUNT, 0, 0));
+        for (int i = 0; i < count; ++i) {
+            if (static_cast<int>(SendMessageW(listBox_, LB_GETITEMDATA, i, 0)) == id) {
+                foundIndex = i;
+                break;
+            }
+        }
+    }
+    SendMessageW(listBox_, LB_SETCURSEL, foundIndex, 0);
+    updatingUi_ = false;
 }
 
 void MainWindow::syncUiFromDocument() {
@@ -352,23 +365,7 @@ void MainWindow::syncSelectionPanel() {
     } else {
         const bool preserveDraft = (sel->id() == editingId_ && commentDirty_);
         editingId_ = sel->id();
-        std::wstring info = L"#" + std::to_wstring(sel->number()) + L"  " + sel->kindLabel() + L"\r\n";
-        if (const auto* p = dynamic_cast<const PointAnnotation*>(sel)) {
-            info += L"位置 (" + std::to_wstring(p->position().x) + L", " + std::to_wstring(p->position().y) + L")";
-        } else if (const auto* r = dynamic_cast<const RegionAnnotation*>(sel)) {
-            const RectI& src = r->source();
-            info += L"原区 (" + std::to_wstring(src.x1) + L"," + std::to_wstring(src.y1) + L") " +
-                    std::to_wstring(src.width()) + L"×" + std::to_wstring(src.height());
-            if (r->isMoved()) {
-                wchar_t buf[96];
-                std::swprintf(buf, 96, L"  位移(%+d,%+d) 缩放%.2f×%.2f", r->target().x1 - src.x1,
-                              r->target().y1 - src.y1, r->scaleX(), r->scaleY());
-                info += buf;
-            }
-        } else {
-            info += L"作用于整张画面的总体要求";
-        }
-        SetWindowTextW(lblDetail_, info.c_str());
+        SetWindowTextW(lblDetail_, sel->detailText().c_str());
         if (!preserveDraft) {
             commentDirty_ = false;
             SetWindowTextW(commentEdit_, sel->comment().c_str());
@@ -376,23 +373,23 @@ void MainWindow::syncSelectionPanel() {
         EnableWindow(commentEdit_, TRUE);
         EnableWindow(btnSaveComment_, TRUE);
         EnableWindow(btnDelete_, TRUE);
-        const auto* region = dynamic_cast<const RegionAnnotation*>(sel);
-        EnableWindow(btnResetMove_, region != nullptr && region->isMoved());
+        EnableWindow(btnResetMove_, sel->canResetMovement());
     }
     updatingUi_ = false;
 }
 
+void MainWindow::updateToolButton(HWND btn, const wchar_t* name, Tool target, Tool current) {
+    const std::wstring s = (current == target) ? (std::wstring(L"● ") + name) : std::wstring(name);
+    SetWindowTextW(btn, s.c_str());
+}
+
 void MainWindow::syncToolButtons() {
     const Tool t = canvas_.tool();
-    auto setLabel = [&](HWND btn, const wchar_t* name, Tool target) {
-        const std::wstring s = (t == target) ? (std::wstring(L"● ") + name) : std::wstring(name);
-        SetWindowTextW(btn, s.c_str());
-    };
-    setLabel(btnToolSelect_, L"选择 [1]", Tool::Select);
-    setLabel(btnToolPoint_, L"点批注 [2]", Tool::Point);
-    setLabel(btnToolRegion_, L"框批注 [3]", Tool::Region);
-    setLabel(btnToolSmart_, L"智能选块 [4]", Tool::SmartRegion);
-    setLabel(btnToolExplode_, L"大爆炸 [5]", Tool::Explode);
+    updateToolButton(btnToolSelect_, L"选择 [1]", Tool::Select, t);
+    updateToolButton(btnToolPoint_, L"点批注 [2]", Tool::Point, t);
+    updateToolButton(btnToolRegion_, L"框批注 [3]", Tool::Region, t);
+    updateToolButton(btnToolSmart_, L"智能选块 [4]", Tool::SmartRegion, t);
+    updateToolButton(btnToolExplode_, L"大爆炸 [5]", Tool::Explode, t);
 
     if (menuBar_ != nullptr) {
         CheckMenuRadioItem(menuBar_, ID_TOOL_SELECT, ID_TOOL_EXPLODE,
@@ -403,9 +400,9 @@ void MainWindow::syncToolButtons() {
 void MainWindow::updateTitleAndStatus() {
     std::wstring docName;
     if (!projectPath_.empty()) {
-        docName = text::fileName(projectPath_);
+        docName = FileUtil::fileName(projectPath_);
     } else if (!doc_.imagePath().empty()) {
-        docName = text::fileName(doc_.imagePath());
+        docName = FileUtil::fileName(doc_.imagePath());
     } else if (doc_.isSampleCanvas()) {
         docName = L"示例画布";
     } else {
@@ -420,12 +417,13 @@ void MainWindow::updateTitleAndStatus() {
     SetWindowTextW(hwnd(), title.c_str());
 
     if (statusBar_ != nullptr) {
-        std::wstring summary = std::to_wstring(doc_.canvas().width) + L"×" + std::to_wstring(doc_.canvas().height) +
-                               L"  |  批注 " + std::to_wstring(doc_.count()) + L" 条" +
-                               (doc_.isDirty() ? L"  [未保存]" : L"");
+        const std::wstring summary = std::to_wstring(doc_.canvas().width) + L"×" +
+                                     std::to_wstring(doc_.canvas().height) + L"  |  批注 " +
+                                     std::to_wstring(doc_.count()) + L" 条" +
+                                     (doc_.isDirty() ? L"  [未保存]" : L"");
         SendMessageW(statusBar_, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(summary.c_str()));
 
-        std::wstring zoomStr = std::to_wstring(static_cast<int>(std::lround(canvas_.zoom() * 100))) + L"%";
+        const std::wstring zoomStr = std::to_wstring(static_cast<int>(std::lround(canvas_.zoom() * 100))) + L"%";
         SendMessageW(statusBar_, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(zoomStr.c_str()));
     }
 }
@@ -434,7 +432,7 @@ void MainWindow::setStatus(const std::wstring& text) {
     statusText_ = text;
     if (statusBar_ != nullptr) {
         SendMessageW(statusBar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(statusText_.c_str()));
-        std::wstring zoomStr = std::to_wstring(static_cast<int>(std::lround(canvas_.zoom() * 100))) + L"%";
+        const std::wstring zoomStr = std::to_wstring(static_cast<int>(std::lround(canvas_.zoom() * 100))) + L"%";
         SendMessageW(statusBar_, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(zoomStr.c_str()));
     }
 }
@@ -442,6 +440,8 @@ void MainWindow::setStatus(const std::wstring& text) {
 void MainWindow::showError(const std::wstring& title, const std::wstring& message) {
     MessageBoxW(hwnd(), message.c_str(), title.c_str(), MB_OK | MB_ICONERROR);
 }
+
+// ------------------------------------------------------------------ 文档操作
 
 bool MainWindow::commitCommentEdit() {
     if (!commentDirty_ || editingId_ <= 0) {
@@ -474,18 +474,22 @@ void MainWindow::setTool(Tool tool) {
     syncToolButtons();
 }
 
+void MainWindow::resetWorkspace(SizeI size, const std::wstring& imagePath, const std::wstring& statusMsg) {
+    projectPath_.clear();
+    history_.clear();
+    canvas_.clearSmartBlockCache();
+    doc_.reset(size, imagePath);
+    canvas_.fitToWindow();
+    setStatus(statusMsg);
+}
+
 void MainWindow::openSampleCanvas() {
     if (!confirmDiscardChanges()) {
         return;
     }
-    const SizeI size{1120, 760};
+    const SizeI size(1120, 760);
     image_.createSample(size);
-    projectPath_.clear();
-    history_.clear();
-    canvas_.clearSmartBlockCache();
-    doc_.reset(size, L"");
-    canvas_.fitToWindow();
-    setStatus(L"已创建示例商城画布，可直接点批注、框批注、智能选块或大爆炸");
+    resetWorkspace(size, L"", L"已创建示例商城画布，可直接点批注、框批注、智能选块或大爆炸");
 }
 
 void MainWindow::openImageFile(const std::wstring& path) {
@@ -493,19 +497,14 @@ void MainWindow::openImageFile(const std::wstring& path) {
         return;
     }
     image_.loadFromFile(path);
-    projectPath_.clear();
-    history_.clear();
-    canvas_.clearSmartBlockCache();
-    doc_.reset(image_.size(), path);
-    canvas_.fitToWindow();
-    setStatus(L"已打开图片：" + text::fileName(path));
+    resetWorkspace(image_.size(), path, L"已打开图片：" + FileUtil::fileName(path));
 }
 
 void MainWindow::openProjectFile(const std::wstring& path) {
     if (!confirmDiscardChanges()) {
         return;
     }
-    const std::string bytes = text::readFile(path);
+    const std::string bytes = FileUtil::readAll(path);
     ProjectSerializer ser;
     auto loaded = ser.load(bytes, path);
 
@@ -519,17 +518,25 @@ void MainWindow::openProjectFile(const std::wstring& path) {
     canvas_.clearSmartBlockCache();
     ser.apply(loaded, doc_);
     canvas_.fitToWindow();
-    setStatus(L"已打开项目：" + text::fileName(path));
+    setStatus(L"已打开项目：" + FileUtil::fileName(path));
+}
+
+void MainWindow::openFileByPath(const std::wstring& path) {
+    if (FileUtil::extensionOf(path) == L".ehproj") {
+        openProjectFile(path);
+    } else {
+        openImageFile(path);
+    }
 }
 
 bool MainWindow::saveProjectToPath(const std::wstring& path) {
     commitCommentEdit();
     const std::string json = ProjectSerializer().save(doc_);
-    text::writeFile(path, json);
+    FileUtil::writeAll(path, json);
     projectPath_ = path;
     doc_.markClean();
     updateTitleAndStatus();
-    setStatus(L"项目已保存：" + text::fileName(path));
+    setStatus(L"项目已保存：" + FileUtil::fileName(path));
     return true;
 }
 
@@ -549,9 +556,11 @@ bool MainWindow::confirmDiscardChanges() {
     return true;
 }
 
+// ------------------------------------------------------------------ 命令处理
+
 void MainWindow::cmdOpenImage() {
-    const std::wstring path =
-        promptOpenPath(L"打开图片", L"图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0所有文件 (*.*)\0*.*\0");
+    const std::wstring path = FileDialog::openFile(
+        hwnd(), L"打开图片", L"图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0所有文件 (*.*)\0*.*\0");
     if (!path.empty()) {
         openImageFile(path);
     }
@@ -562,18 +571,14 @@ void MainWindow::cmdPasteImage() {
         return;
     }
     image_.loadFromClipboard(hwnd());
-    projectPath_.clear();
-    history_.clear();
-    canvas_.clearSmartBlockCache();
-    doc_.reset(image_.size(), L"");
-    canvas_.fitToWindow();
-    setStatus(L"已从剪贴板粘贴图片（" + std::to_wstring(image_.size().width) + L"×" +
-              std::to_wstring(image_.size().height) + L"）");
+    const SizeI sz = image_.size();
+    resetWorkspace(sz, L"",
+                   L"已从剪贴板粘贴图片（" + std::to_wstring(sz.width) + L"×" + std::to_wstring(sz.height) + L"）");
 }
 
 void MainWindow::cmdOpenProject() {
     const std::wstring path =
-        promptOpenPath(L"打开项目文件", L"EditHere Lite 项目 (*.ehproj)\0*.ehproj\0所有文件 (*.*)\0*.*\0");
+        FileDialog::openFile(hwnd(), L"打开项目文件", L"EditHere Lite 项目 (*.ehproj)\0*.ehproj\0所有文件 (*.*)\0*.*\0");
     if (!path.empty()) {
         openProjectFile(path);
     }
@@ -587,8 +592,9 @@ bool MainWindow::cmdSaveProject(bool saveAs) {
     }
     std::wstring target = projectPath_;
     if (saveAs || target.empty()) {
-        const std::wstring base = doc_.imagePath().empty() ? L"annotation" : text::baseName(doc_.imagePath());
-        target = promptSavePath(L"保存项目", L"EditHere Lite 项目 (*.ehproj)\0*.ehproj\0", L"ehproj", base + L".ehproj");
+        const std::wstring base = doc_.imagePath().empty() ? L"annotation" : FileUtil::baseName(doc_.imagePath());
+        target = FileDialog::saveFile(hwnd(), L"保存项目", L"EditHere Lite 项目 (*.ehproj)\0*.ehproj\0", L"ehproj",
+                                      base + L".ehproj");
         if (target.empty()) {
             return false;
         }
@@ -617,25 +623,25 @@ void MainWindow::cmdExportFeedbackJson() {
     if (!runExportValidation()) {
         return;
     }
-    const std::wstring imgName = doc_.imagePath().empty() ? L"sample.png" : text::fileName(doc_.imagePath());
-    const std::wstring suggested = text::baseName(imgName) + L".feedback.json";
+    const std::wstring imgName = doc_.imagePath().empty() ? L"sample.png" : FileUtil::fileName(doc_.imagePath());
+    const std::wstring suggested = FileUtil::baseName(imgName) + L".feedback.json";
     const std::wstring path =
-        promptSavePath(L"导出反馈 JSON", L"JSON 文件 (*.json)\0*.json\0", L"json", suggested);
+        FileDialog::saveFile(hwnd(), L"导出反馈 JSON", L"JSON 文件 (*.json)\0*.json\0", L"json", suggested);
     if (path.empty()) {
         return;
     }
     const JsonValue fb = FeedbackExporter().build(doc_, imgName);
-    text::writeFile(path, fb.dump(2));
-    setStatus(L"已导出 feedback-minimal-4 JSON：" + text::fileName(path));
+    FileUtil::writeAll(path, fb.dump(2));
+    setStatus(L"已导出 feedback-minimal-4 JSON：" + FileUtil::fileName(path));
 }
 
 void MainWindow::cmdCopyFeedbackJson() {
     if (!runExportValidation()) {
         return;
     }
-    const std::wstring imgName = doc_.imagePath().empty() ? L"sample.png" : text::fileName(doc_.imagePath());
+    const std::wstring imgName = doc_.imagePath().empty() ? L"sample.png" : FileUtil::fileName(doc_.imagePath());
     const JsonValue fb = FeedbackExporter().build(doc_, imgName);
-    if (writeTextToClipboard(text::toWide(fb.dump(2)))) {
+    if (Clipboard::copyText(hwnd(), TextUtil::toWide(fb.dump(2)))) {
         setStatus(L"已复制 feedback-minimal-4 JSON 到剪贴板");
     } else {
         showError(L"复制失败", L"无法写入系统剪贴板");
@@ -648,14 +654,14 @@ void MainWindow::cmdExportPreviewPng() {
         showError(L"无法导出", L"当前没有打开画布");
         return;
     }
-    const std::wstring base = doc_.imagePath().empty() ? L"sample" : text::baseName(doc_.imagePath());
+    const std::wstring base = doc_.imagePath().empty() ? L"sample" : FileUtil::baseName(doc_.imagePath());
     const std::wstring path =
-        promptSavePath(L"导出批注预览图", L"PNG 图片 (*.png)\0*.png\0", L"png", base + L"_annotated.png");
+        FileDialog::saveFile(hwnd(), L"导出批注预览图", L"PNG 图片 (*.png)\0*.png\0", L"png", base + L"_annotated.png");
     if (path.empty()) {
         return;
     }
     image_.saveAnnotatedPreviewPng(path, doc_);
-    setStatus(L"已导出批注预览图：" + text::fileName(path));
+    setStatus(L"已导出批注预览图：" + FileUtil::fileName(path));
 }
 
 void MainWindow::cmdAddGlobalAnnotation() {
@@ -669,14 +675,7 @@ void MainWindow::cmdAddGlobalAnnotation() {
     history_.execute(std::make_unique<AddAnnotationCommand>(std::move(g)), doc_);
     canvas_.select(id);
     syncSelectionPanel();
-    for (int i = 0; i < static_cast<int>(doc_.count()); ++i) {
-        if (static_cast<int>(SendMessageW(listBox_, LB_GETITEMDATA, i, 0)) == id) {
-            updatingUi_ = true;
-            SendMessageW(listBox_, LB_SETCURSEL, i, 0);
-            updatingUi_ = false;
-            break;
-        }
-    }
+    selectListById(id);
     SetFocus(commentEdit_);
     setStatus(L"已添加全局意见，请在右侧输入总体修改建议");
 }
@@ -695,13 +694,13 @@ void MainWindow::cmdDeleteSelected() {
 
 void MainWindow::cmdResetMovement() {
     commitCommentEdit();
-    auto* r = dynamic_cast<RegionAnnotation*>(doc_.findById(canvas_.selectedId()));
-    if (r == nullptr || !r->isMoved()) {
+    Annotation* sel = doc_.findById(canvas_.selectedId());
+    if (sel == nullptr || !sel->canResetMovement()) {
         return;
     }
-    auto before = r->clone();
-    r->resetMovement();
-    history_.record(std::make_unique<ModifyAnnotationCommand>(std::move(before), r->clone(), L"复原大爆炸位移"));
+    auto before = sel->clone();
+    sel->resetMovement();
+    history_.record(std::make_unique<ModifyAnnotationCommand>(std::move(before), sel->clone(), L"复原大爆炸位移"));
     doc_.notifyChanged();
     setStatus(L"已复原框批注到原始位置");
 }
@@ -759,70 +758,13 @@ void MainWindow::cmdShowAbout() {
     const wchar_t* text =
         L"EditHere Lite - C++ 面向对象图片批注与布局反馈工具\r\n\r\n"
         L"核心自研模块（C++20 / Win32 / GDI+）：\r\n"
-        L"• 自定义 JSON 解析与序列化引擎 (JsonValue)\r\n"
+        L"• 自定义 JSON 解析与序列化引擎 (JsonValue / JsonParser)\r\n"
         L"• 批注多态体系 (Annotation -> Point / Region / Global)\r\n"
-        L"• 命令模式撤销/重做栈 (CommandHistory)\r\n"
+        L"• 观察者接口与命令模式撤销栈 (DocumentObserver / CanvasListener / CommandHistory)\r\n"
         L"• 像素级智能选块检测器 (BlockDetector)\r\n"
-        L"• 业务规则校验与扫描线覆盖率统计 (Validator / Statistics)\r\n"
+        L"• 业务规则校验与扫描线覆盖率统计 (FeedbackValidator / AnnotationStatistics)\r\n"
         L"• 兼容 EditHere feedback-minimal-4 协议导出";
     MessageBoxW(hwnd(), text, L"关于 EditHere Lite", MB_OK | MB_ICONINFORMATION);
-}
-
-std::wstring MainWindow::promptOpenPath(const wchar_t* title, const wchar_t* filter) {
-    wchar_t path[MAX_PATH] = L"";
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd();
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrTitle = title;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    return GetOpenFileNameW(&ofn) ? std::wstring(path) : std::wstring();
-}
-
-std::wstring MainWindow::promptSavePath(const wchar_t* title, const wchar_t* filter, const wchar_t* defaultExt,
-                                        const std::wstring& suggestedName) {
-    wchar_t path[MAX_PATH] = L"";
-    wcsncpy_s(path, suggestedName.c_str(), MAX_PATH - 1);
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd();
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = defaultExt;
-    ofn.lpstrTitle = title;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    return GetSaveFileNameW(&ofn) ? std::wstring(path) : std::wstring();
-}
-
-bool MainWindow::writeTextToClipboard(const std::wstring& text) {
-    if (!OpenClipboard(hwnd())) {
-        return false;
-    }
-    EmptyClipboard();
-    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (mem == nullptr) {
-        CloseClipboard();
-        return false;
-    }
-    void* ptr = GlobalLock(mem);
-    if (ptr == nullptr) {
-        GlobalFree(mem);
-        CloseClipboard();
-        return false;
-    }
-    memcpy(ptr, text.c_str(), bytes);
-    GlobalUnlock(mem);
-    if (SetClipboardData(CF_UNICODETEXT, mem) == nullptr) {
-        GlobalFree(mem);
-        CloseClipboard();
-        return false;
-    }
-    CloseClipboard();
-    return true;
 }
 
 void MainWindow::onCommand(WORD id, WORD notifyCode) {
@@ -912,18 +854,8 @@ void MainWindow::onDropFiles(HDROP drop) {
         DragQueryFileW(drop, 0, path.data(), len + 1);
     }
     DragFinish(drop);
-    if (path.empty()) {
-        return;
-    }
-    const size_t dot = path.find_last_of(L'.');
-    std::wstring ext = dot == std::wstring::npos ? L"" : path.substr(dot);
-    for (wchar_t& c : ext) {
-        c = static_cast<wchar_t>(towlower(c));
-    }
-    if (ext == L".ehproj") {
-        openProjectFile(path);
-    } else {
-        openImageFile(path);
+    if (!path.empty()) {
+        openFileByPath(path);
     }
 }
 

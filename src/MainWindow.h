@@ -1,10 +1,9 @@
 // 主窗口：组织菜单栏、画布视图、右侧属性/列表面板和状态栏。
-// 协调文档（AnnotationDocument）、撤销历史（CommandHistory）、图片资源（ImageResource）
-// 以及校验、统计、项目读写和反馈导出模块。
+// 实现 DocumentObserver 与 CanvasListener 接口，协调文档、撤销历史与图片资源。
 #pragma once
 
-#include <memory>
 #include <string>
+#include <vector>
 
 #include "AnnotationDocument.h"
 #include "CanvasView.h"
@@ -12,7 +11,7 @@
 #include "ImageResource.h"
 #include "Window.h"
 
-class MainWindow : public Window {
+class MainWindow : public Window, public DocumentObserver, public CanvasListener {
 public:
     enum CmdId {
         ID_FILE_OPEN_IMAGE = 1001,
@@ -65,6 +64,7 @@ public:
     void openSampleCanvas();
     void openImageFile(const std::wstring& path);
     void openProjectFile(const std::wstring& path);
+    void openFileByPath(const std::wstring& path);
     bool saveProjectToPath(const std::wstring& path);
     void setTool(Tool tool);
     bool commitCommentEdit();
@@ -72,17 +72,35 @@ public:
     const AnnotationDocument& document() const { return doc_; }
     const CommandHistory& history() const { return history_; }
 
+    // DocumentObserver
+    void onDocumentChanged() override;
+
+    // CanvasListener
+    void onSelectionChanged(int id) override;
+    void onAnnotationCreated(int id) override;
+    void onStatusMessage(const std::wstring& message) override;
+    void onErrorMessage(const std::wstring& message) override;
+
 protected:
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) override;
 
 private:
+    static constexpr int kPanelWidth = 336;
+    static constexpr int kMargin = 10;
+
     void createMenus();
     void createControls(HINSTANCE instance);
+    HWND createLabel(const wchar_t* text, bool bold = false);
+    HWND createButton(const wchar_t* text, WORD id);
     void layoutControls(int width, int height);
+    void layoutRow(const std::vector<HWND>& controls, int x, int& y, int width, int height, int gap);
     void syncUiFromDocument();
     void syncSelectionPanel();
     void syncToolButtons();
+    void updateToolButton(HWND btn, const wchar_t* name, Tool target, Tool current);
+    void selectListById(int id);
     void updateTitleAndStatus();
+    void resetWorkspace(SizeI size, const std::wstring& imagePath, const std::wstring& statusMsg);
 
     void onCommand(WORD id, WORD notifyCode);
     void onDropFiles(HDROP drop);
@@ -106,10 +124,6 @@ private:
     void cmdShowUsage();
     void cmdShowAbout();
 
-    std::wstring promptOpenPath(const wchar_t* title, const wchar_t* filter);
-    std::wstring promptSavePath(const wchar_t* title, const wchar_t* filter, const wchar_t* defaultExt,
-                                const std::wstring& suggestedName);
-    bool writeTextToClipboard(const std::wstring& text);
     bool runExportValidation();
 
     AnnotationDocument doc_;

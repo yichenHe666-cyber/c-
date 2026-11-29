@@ -15,7 +15,7 @@ std::string ProjectSerializer::save(const AnnotationDocument& doc) const {
 
     JsonValue image = JsonValue::object();
     image.set("sample", doc.isSampleCanvas());
-    image.set("path", text::toUtf8(doc.imagePath()));
+    image.set("path", TextUtil::toUtf8(doc.imagePath()));
     image.set("width", doc.canvas().width);
     image.set("height", doc.canvas().height);
     root.set("image", image);
@@ -37,18 +37,18 @@ ProjectSerializer::LoadedProject ProjectSerializer::load(const std::string& json
     }
     const JsonValue& image = root.get("image");
     LoadedProject p;
-    p.canvas = SizeI{image.get("width").asInt(), image.get("height").asInt()};
+    p.canvas = SizeI(image.get("width").asInt(), image.get("height").asInt());
     if (p.canvas.isEmpty() || p.canvas.width > AnnotationDocument::kMaxCanvasSide ||
         p.canvas.height > AnnotationDocument::kMaxCanvasSide) {
         throw JsonError("项目中的画布尺寸无效");
     }
     if (!image.boolOr("sample", false)) {
-        p.imagePath = text::toWide(image.get("path").asString());
-        if (GetFileAttributesW(p.imagePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        p.imagePath = TextUtil::toWide(image.get("path").asString());
+        if (!FileUtil::exists(p.imagePath)) {
             // 图片和项目一起被移动过：按同目录同名文件查找。
-            const std::wstring sibling = text::directoryOf(projectPath) + L"\\" + text::fileName(p.imagePath);
-            if (GetFileAttributesW(sibling.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                throw DocumentError("找不到项目引用的图片：" + text::toUtf8(p.imagePath));
+            const std::wstring sibling = FileUtil::directoryOf(projectPath) + L"\\" + FileUtil::fileName(p.imagePath);
+            if (!FileUtil::exists(sibling)) {
+                throw DocumentError("找不到项目引用的图片：" + TextUtil::toUtf8(p.imagePath));
             }
             p.imagePath = sibling;
         }
@@ -75,8 +75,8 @@ ProjectSerializer::LoadedProject ProjectSerializer::load(const std::string& json
 
 void ProjectSerializer::apply(LoadedProject& project, AnnotationDocument& doc) const {
     doc.reset(project.canvas, project.imagePath);
-    for (auto& a : project.annotations) {
-        doc.insert(doc.count(), std::move(a));
+    for (size_t i = 0; i < project.annotations.size(); ++i) {
+        doc.insert(doc.count(), std::move(project.annotations[i]));
     }
     project.annotations.clear();
     doc.setNextId(project.nextId);
@@ -94,7 +94,7 @@ JsonValue FeedbackExporter::build(const AnnotationDocument& doc, const std::wstr
     root.set("tool", tool);
     root.set("annotationSpace", "result");
     if (!imageFileName.empty()) {
-        root.set("image", text::toUtf8(imageFileName));
+        root.set("image", TextUtil::toUtf8(imageFileName));
     }
 
     // 全局意见放在最前面，其余按添加顺序排列。

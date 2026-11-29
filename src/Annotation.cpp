@@ -1,32 +1,18 @@
 #include "Annotation.h"
 
 #include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <string>
 
+#include "FeedbackValidator.h"
 #include "TextUtil.h"
 
 using namespace Gdiplus;
 
 PointI ViewTransform::toImage(int sx, int sy) const {
-    return PointI{static_cast<int>(std::floor((sx - offsetX) / scale)),
-                  static_cast<int>(std::floor((sy - offsetY) / scale))};
-}
-
-JsonValue rectToJson(const RectI& r) {
-    JsonValue o = JsonValue::object();
-    o.set("x1", r.x1);
-    o.set("y1", r.y1);
-    o.set("x2", r.x2);
-    o.set("y2", r.y2);
-    return o;
-}
-
-RectI rectFromJson(const JsonValue& json) {
-    return RectI{json.get("x1").asInt(), json.get("y1").asInt(), json.get("x2").asInt(), json.get("y2").asInt()};
-}
-
-static double round2(double v) {
-    return std::max(0.01, std::round(v * 100.0) / 100.0);
+    return PointI(static_cast<int>(std::floor((sx - offsetX) / scale)),
+                  static_cast<int>(std::floor((sy - offsetY) / scale)));
 }
 
 // ================================================================== Annotation
@@ -40,13 +26,19 @@ void Annotation::setComment(const std::wstring& comment) {
 }
 
 bool Annotation::hasComment() const {
-    return !text::isBlank(comment_);
+    return !TextUtil::isBlank(comment_);
 }
 
 std::wstring Annotation::summary() const {
     std::wstring s = L"#" + std::to_wstring(number_) + L" [" + kindLabel() + L"] ";
-    s += hasComment() ? text::ellipsize(text::trim(comment_), 40) : L"（未填写意见）";
+    s += hasComment() ? TextUtil::ellipsize(TextUtil::trim(comment_), 40) : L"（未填写意见）";
     return s;
+}
+
+void Annotation::validateSelf(SizeI, std::vector<ValidationIssue>& out) const {
+    if (!hasComment()) {
+        out.push_back({Severity::Error, id_, L"意见为空"});
+    }
 }
 
 JsonValue Annotation::feedbackBase(const char* kind) const {
@@ -60,17 +52,34 @@ JsonValue Annotation::projectBase(const char* type) const {
     JsonValue o = JsonValue::object();
     o.set("type", type);
     o.set("id", id_);
-    o.set("comment", text::toUtf8(comment_));
+    o.set("comment", TextUtil::toUtf8(comment_));
     return o;
 }
 
-static JsonValue annotationTexts(const std::wstring& comment) {
+JsonValue Annotation::rectToJson(const RectI& r) {
+    JsonValue o = JsonValue::object();
+    o.set("x1", r.x1);
+    o.set("y1", r.y1);
+    o.set("x2", r.x2);
+    o.set("y2", r.y2);
+    return o;
+}
+
+RectI Annotation::rectFromJson(const JsonValue& json) {
+    return RectI(json.get("x1").asInt(), json.get("y1").asInt(), json.get("x2").asInt(), json.get("y2").asInt());
+}
+
+JsonValue Annotation::annotationTexts(const std::wstring& comment) {
     JsonValue arr = JsonValue::array();
-    const std::wstring t = text::trim(comment);
+    const std::wstring t = TextUtil::trim(comment);
     if (!t.empty()) {
-        arr.push(text::toUtf8(t));
+        arr.push(TextUtil::toUtf8(t));
     }
     return arr;
+}
+
+double Annotation::round2(double v) {
+    return std::max(0.01, std::round(v * 100.0) / 100.0);
 }
 
 void Annotation::paintBadge(Graphics& g, PointF at, Color color) const {
@@ -93,19 +102,18 @@ void Annotation::paintBadge(Graphics& g, PointF at, Color color) const {
 std::unique_ptr<Annotation> Annotation::fromProject(const JsonValue& json, SizeI canvas) {
     const std::string type = json.get("type").asString();
     const int id = json.get("id").asInt();
-    const std::wstring comment = text::toWide(json.stringOr("comment", ""));
+    const std::wstring comment = TextUtil::toWide(json.stringOr("comment", ""));
     if (id <= 0) {
         throw JsonError("annotation id must be positive");
     }
     if (type == "point") {
-        PointI p{json.get("x").asInt(), json.get("y").asInt()};
-        auto a = std::make_unique<PointAnnotation>(id, clampPoint(p, canvas), comment);
-        return a;
+        const PointI p(json.get("x").asInt(), json.get("y").asInt());
+        return std::make_unique<PointAnnotation>(id, p.clamped(canvas), comment);
     }
     if (type == "region") {
-        const RectI source = clampRect(rectFromJson(json.get("source")), canvas);
+        const RectI source = rectFromJson(json.get("source")).clamped(canvas);
         RectI target = json.has("target") ? rectFromJson(json.get("target")) : source;
-        target = keepInside(target, canvas);
+        target = target.keptInside(canvas);
         if (source.width() < RegionAnnotation::kMinSize || source.height() < RegionAnnotation::kMinSize) {
             throw JsonError("region annotation too small");
         }
@@ -124,8 +132,13 @@ std::unique_ptr<Annotation> Annotation::fromProject(const JsonValue& json, SizeI
 PointAnnotation::PointAnnotation(int id, PointI pos, std::wstring comment)
     : Annotation(id, std::move(comment)), pos_(pos) {}
 
+std::wstring PointAnnotation::detailText() const {
+    return L"#" + std::to_wstring(number()) + L"  " + kindLabel() + L"\r\n位置 (" + std::to_wstring(pos_.x) +
+           L", " + std::to_wstring(pos_.y) + L")";
+}
+
 RectI PointAnnotation::bounds() const {
-    return RectI{pos_.x - kRadius, pos_.y - kRadius, pos_.x + kRadius, pos_.y + kRadius};
+    return RectI(pos_.x - kRadius, pos_.y - kRadius, pos_.x + kRadius, pos_.y + kRadius);
 }
 
 bool PointAnnotation::hitTest(PointI p, int tolerance) const {
@@ -136,7 +149,7 @@ bool PointAnnotation::hitTest(PointI p, int tolerance) const {
 }
 
 void PointAnnotation::translate(int dx, int dy, SizeI canvas) {
-    pos_ = clampPoint(PointI{pos_.x + dx, pos_.y + dy}, canvas);
+    pos_ = PointI(pos_.x + dx, pos_.y + dy).clamped(canvas);
 }
 
 void PointAnnotation::paint(const PaintContext& ctx) const {
@@ -146,6 +159,13 @@ void PointAnnotation::paint(const PaintContext& ctx) const {
         ctx.g.DrawEllipse(&halo, c.X - 16, c.Y - 16, 32.0f, 32.0f);
     }
     paintBadge(ctx.g, c, Color(235, 220, 38, 38));
+}
+
+void PointAnnotation::validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const {
+    Annotation::validateSelf(canvas, out);
+    if (pos_.x < 0 || pos_.y < 0 || pos_.x >= canvas.width || pos_.y >= canvas.height) {
+        out.push_back({Severity::Error, id(), L"点位于图片之外"});
+    }
 }
 
 JsonValue PointAnnotation::toFeedback() const {
@@ -170,17 +190,31 @@ JsonValue PointAnnotation::toProject() const {
 RegionAnnotation::RegionAnnotation(int id, RectI source, std::wstring comment)
     : Annotation(id, std::move(comment)), source_(source), target_(source) {}
 
+std::wstring RegionAnnotation::detailText() const {
+    std::wostringstream oss;
+    oss << L"#" << number() << L"  " << kindLabel() << L"\r\n"
+        << L"原区 (" << source_.x1 << L"," << source_.y1 << L") "
+        << source_.width() << L"×" << source_.height();
+    if (isMoved()) {
+        const int dx = target_.x1 - source_.x1;
+        const int dy = target_.y1 - source_.y1;
+        oss << L"  位移(" << (dx >= 0 ? L"+" : L"") << dx << L"," << (dy >= 0 ? L"+" : L"") << dy << L")"
+            << L" 缩放" << std::fixed << std::setprecision(2) << scaleX() << L"×" << scaleY();
+    }
+    return oss.str();
+}
+
 void RegionAnnotation::setGeometry(const RectI& source, const RectI& target) {
     source_ = source;
     target_ = target;
 }
 
 void RegionAnnotation::moveTarget(int dx, int dy, SizeI canvas) {
-    target_ = keepInside(target_.translated(dx, dy), canvas);
+    target_ = target_.translated(dx, dy).keptInside(canvas);
 }
 
 void RegionAnnotation::resizeTarget(Handle handle, PointI to, SizeI canvas) {
-    const PointI p = clampPoint(to, SizeI{canvas.width + 1, canvas.height + 1});
+    const PointI p = to.clamped(SizeI(canvas.width + 1, canvas.height + 1));
     RectI r = target_;
     switch (handle) {
         case Handle::TopLeft:
@@ -202,12 +236,12 @@ void RegionAnnotation::resizeTarget(Handle handle, PointI to, SizeI canvas) {
         case Handle::None:
             return;
     }
-    target_ = keepInside(r, canvas);
+    target_ = r.keptInside(canvas);
 }
 
 RegionAnnotation::Handle RegionAnnotation::hitHandle(PointI p, int tolerance) const {
-    const PointI corners[4] = {{target_.x1, target_.y1}, {target_.x2, target_.y1}, {target_.x2, target_.y2},
-                               {target_.x1, target_.y2}};
+    const PointI corners[4] = {PointI(target_.x1, target_.y1), PointI(target_.x2, target_.y1),
+                               PointI(target_.x2, target_.y2), PointI(target_.x1, target_.y2)};
     for (int i = 0; i < 4; ++i) {
         if (std::abs(p.x - corners[i].x) <= tolerance && std::abs(p.y - corners[i].y) <= tolerance) {
             return static_cast<Handle>(i);
@@ -224,6 +258,15 @@ double RegionAnnotation::scaleY() const {
     return source_.height() > 0 ? static_cast<double>(target_.height()) / source_.height() : 1.0;
 }
 
+double RegionAnnotation::displacement() const {
+    if (!isMoved()) {
+        return 0.0;
+    }
+    const double dx = target_.center().x - source_.center().x;
+    const double dy = target_.center().y - source_.center().y;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
 bool RegionAnnotation::hitTest(PointI p, int tolerance) const {
     return target_.inflated(tolerance).contains(p);
 }
@@ -231,7 +274,7 @@ bool RegionAnnotation::hitTest(PointI p, int tolerance) const {
 void RegionAnnotation::translate(int dx, int dy, SizeI canvas) {
     // 未移动时整体平移批注框；已移动时源区域固定（它描述原图内容），只平移目标。
     if (!isMoved()) {
-        source_ = keepInside(source_.translated(dx, dy), canvas);
+        source_ = source_.translated(dx, dy).keptInside(canvas);
         target_ = source_;
     } else {
         moveTarget(dx, dy, canvas);
@@ -277,12 +320,37 @@ void RegionAnnotation::paint(const PaintContext& ctx) const {
         Pen handlePen(accent, 1.5f);
         const PointF corners[4] = {PointF(dst.X, dst.Y), PointF(dst.X + dst.Width, dst.Y),
                                    PointF(dst.X + dst.Width, dst.Y + dst.Height), PointF(dst.X, dst.Y + dst.Height)};
-        for (const auto& c : corners) {
-            ctx.g.FillRectangle(&handleFill, c.X - 4, c.Y - 4, 8.0f, 8.0f);
-            ctx.g.DrawRectangle(&handlePen, c.X - 4, c.Y - 4, 8.0f, 8.0f);
+        for (int i = 0; i < 4; ++i) {
+            ctx.g.FillRectangle(&handleFill, corners[i].X - 4, corners[i].Y - 4, 8.0f, 8.0f);
+            ctx.g.DrawRectangle(&handlePen, corners[i].X - 4, corners[i].Y - 4, 8.0f, 8.0f);
         }
     }
     paintBadge(ctx.g, PointF(dst.X, dst.Y), accent);
+}
+
+void RegionAnnotation::validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const {
+    if (!hasComment()) {
+        // 移动过的框即使没写意见也表达了布局修改，只给警告；其他批注必须填写意见。
+        if (isMoved()) {
+            out.push_back({Severity::Warning, id(), L"已移动但未填写意见，AI 只能看到位置变化"});
+        } else {
+            out.push_back({Severity::Error, id(), L"意见为空"});
+        }
+    }
+    if (source_.width() < kMinSize || source_.height() < kMinSize) {
+        out.push_back({Severity::Error, id(), L"框选区域过小（边长至少 4 像素）"});
+    }
+    if (source_.x1 < 0 || source_.y1 < 0 || source_.x2 > canvas.width || source_.y2 > canvas.height) {
+        out.push_back({Severity::Error, id(), L"框选区域超出图片范围"});
+    }
+    if (isMoved()) {
+        const double sx = scaleX();
+        const double sy = scaleY();
+        if (sx < FeedbackValidator::kMinScale || sx > FeedbackValidator::kMaxScale ||
+            sy < FeedbackValidator::kMinScale || sy > FeedbackValidator::kMaxScale) {
+            out.push_back({Severity::Warning, id(), L"缩放比例过大或过小，请确认是否误操作"});
+        }
+    }
 }
 
 JsonValue RegionAnnotation::toFeedback() const {
@@ -317,6 +385,10 @@ JsonValue RegionAnnotation::toProject() const {
 // ================================================================== GlobalAnnotation
 
 GlobalAnnotation::GlobalAnnotation(int id, std::wstring comment) : Annotation(id, std::move(comment)) {}
+
+std::wstring GlobalAnnotation::detailText() const {
+    return L"#" + std::to_wstring(number()) + L"  " + kindLabel() + L"\r\n作用于整张画面的总体要求";
+}
 
 JsonValue GlobalAnnotation::toFeedback() const {
     JsonValue o = feedbackBase("global");

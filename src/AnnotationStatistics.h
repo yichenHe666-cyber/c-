@@ -26,6 +26,14 @@ public:
     static long long unionArea(const std::vector<RectI>& rects);
 
 private:
+    struct Interval {
+        int start;
+        int end;
+    };
+
+    static bool compareInterval(const Interval& a, const Interval& b);
+    static long long mergeIntervalsLength(std::vector<Interval>& spans);
+
     int points_ = 0;
     int regions_ = 0;
     int moved_ = 0;

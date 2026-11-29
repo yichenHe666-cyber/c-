@@ -3,11 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <memory>
 
 using namespace Gdiplus;
-
-namespace {
 
 // RAII 封装 Gdiplus::Bitmap::LockBits，保证异常或提前返回时正确 UnlockBits。
 class BitmapLock {
@@ -35,93 +32,48 @@ private:
     bool ok_ = false;
 };
 
-template <typename Fn>
-void findComponents(const std::vector<int>& labels, int w, int h, bool skipZero, Fn&& onComponent) {
-    std::vector<uint8_t> seen(static_cast<size_t>(w) * h, 0);
-    std::vector<int> queue(static_cast<size_t>(w) * h);
-    for (int seed = 0; seed < w * h; ++seed) {
-        if (seen[seed] || (skipZero && labels[seed] == 0)) {
-            continue;
-        }
-        const int target = labels[seed];
-        int head = 0;
-        int tail = 1;
-        queue[0] = seed;
-        seen[seed] = 1;
-
-        int minX = seed % w;
-        int maxX = minX;
-        int minY = seed / w;
-        int maxY = minY;
-
-        auto tryPush = [&](int idx) {
-            if (!seen[idx] && labels[idx] == target) {
-                seen[idx] = 1;
-                queue[tail++] = idx;
-            }
-        };
-
-        while (head < tail) {
-            const int cur = queue[head++];
-            const int x = cur % w;
-            const int y = cur / w;
-            minX = std::min(minX, x);
-            maxX = std::max(maxX, x);
-            minY = std::min(minY, y);
-            maxY = std::max(maxY, y);
-            if (x > 0) tryPush(cur - 1);
-            if (x + 1 < w) tryPush(cur + 1);
-            if (y > 0) tryPush(cur - w);
-            if (y + 1 < h) tryPush(cur + w);
-        }
-        onComponent(RectI{minX, minY, maxX + 1, maxY + 1}, tail);
-    }
+int BlockDetector::maxChannelDiff(const unsigned char* a, const unsigned char* b) {
+    const int db = std::abs(static_cast<int>(a[0]) - static_cast<int>(b[0]));
+    const int dg = std::abs(static_cast<int>(a[1]) - static_cast<int>(b[1]));
+    const int dr = std::abs(static_cast<int>(a[2]) - static_cast<int>(b[2]));
+    return std::max(db, std::max(dg, dr));
 }
 
-}  // namespace
-
-std::vector<RectI> BlockDetector::detect(Bitmap* bitmap) const {
-    if (bitmap == nullptr) {
-        return {};
-    }
-    const int origW = static_cast<int>(bitmap->GetWidth());
-    const int origH = static_cast<int>(bitmap->GetHeight());
-    if (origW < 16 || origH < 16) {
-        return {};
-    }
-
+std::unique_ptr<Bitmap> BlockDetector::scaleDown(Bitmap* bitmap, int origW, int origH, int& outW, int& outH) {
     // 等比例缩放到不超过 kMaxSampleSide，既能识别界面块又控制检测耗时在几十毫秒内。
     const double ratio = std::min(1.0, static_cast<double>(kMaxSampleSide) / std::max(origW, origH));
-    const int w = std::max(16, static_cast<int>(std::lround(origW * ratio)));
-    const int h = std::max(16, static_cast<int>(std::lround(origH * ratio)));
+    outW = std::max(16, static_cast<int>(std::lround(origW * ratio)));
+    outH = std::max(16, static_cast<int>(std::lround(origH * ratio)));
 
-    std::unique_ptr<Bitmap> scaledHolder;
-    Bitmap* work = bitmap;
-    if (w != origW || h != origH) {
-        scaledHolder = std::make_unique<Bitmap>(w, h, PixelFormat32bppARGB);
-        Graphics g(scaledHolder.get());
-        g.SetInterpolationMode(InterpolationModeBilinear);
-        g.DrawImage(bitmap, 0, 0, w, h);
-        work = scaledHolder.get();
+    if (outW == origW && outH == origH) {
+        return nullptr;
     }
+    auto scaled = std::make_unique<Bitmap>(outW, outH, PixelFormat32bppARGB);
+    Graphics g(scaled.get());
+    g.SetInterpolationMode(InterpolationModeBilinear);
+    g.DrawImage(bitmap, 0, 0, outW, outH);
+    return scaled;
+}
 
+bool BlockDetector::buildFeatureMaps(Bitmap* work, int w, int h,
+                                     std::vector<int>& quantized, std::vector<int>& edges) {
     BitmapLock lock(work, w, h);
     if (!lock.ok()) {
-        return {};
+        return false;
     }
 
     const size_t pixelCount = static_cast<size_t>(w) * h;
-    std::vector<int> quantized(pixelCount);
-    std::vector<int> edges(pixelCount, 0);
+    quantized.assign(pixelCount, 0);
+    edges.assign(pixelCount, 0);
 
-    // 1. 量化 RGB（每通道取高 4 位）用于纯色/渐变卡片或按钮连通域提取。
+    // 1. 量化 RGB（每通道按 16 级量化）用于纯色/渐变卡片或按钮连通域提取。
     for (int y = 0; y < h; ++y) {
         const uint8_t* p = lock.row(y);
         for (int x = 0; x < w; ++x) {
-            const int b = p[x * 4 + 0] >> 4;
-            const int g = p[x * 4 + 1] >> 4;
-            const int r = p[x * 4 + 2] >> 4;
-            quantized[static_cast<size_t>(y) * w + x] = (r << 8) | (g << 4) | b;
+            const int b = p[x * 4 + 0] / 16;
+            const int g = p[x * 4 + 1] / 16;
+            const int r = p[x * 4 + 2] / 16;
+            quantized[static_cast<size_t>(y) * w + x] = (r * 256) + (g * 16) + b;
         }
     }
 
@@ -133,85 +85,131 @@ std::vector<RectI> BlockDetector::detect(Bitmap* bitmap) const {
             const uint8_t* a = cur + x * 4;
             const uint8_t* right = cur + (x + 1) * 4;
             const uint8_t* down = below + x * 4;
-            const int dx = std::max({std::abs(int(a[0]) - right[0]), std::abs(int(a[1]) - right[1]),
-                                     std::abs(int(a[2]) - right[2])});
-            const int dy = std::max({std::abs(int(a[0]) - down[0]), std::abs(int(a[1]) - down[1]),
-                                     std::abs(int(a[2]) - down[2])});
-            if (dx > 28 || dy > 28) {
+            if (maxChannelDiff(a, right) > 28 || maxChannelDiff(a, down) > 28) {
                 edges[static_cast<size_t>(y) * w + x] = 1;
             }
         }
     }
+    return true;
+}
 
-    // 3. 使用二维前缀和快速对边缘图做横向 9x3 膨胀，使同一行文字或相邻控件聚合成块。
-    std::vector<int> prefix(static_cast<size_t>(w + 1) * (h + 1), 0);
+std::vector<int> BlockDetector::dilateMask(const std::vector<int>& mask, int w, int h, int radiusX, int radiusY) {
+    const size_t pixelCount = static_cast<size_t>(w) * h;
+    std::vector<int> horiz(pixelCount, 0);
+    std::vector<int> out(pixelCount, 0);
+
+    // 第一遍：水平方向膨胀
     for (int y = 0; y < h; ++y) {
-        int rowSum = 0;
         for (int x = 0; x < w; ++x) {
-            rowSum += edges[static_cast<size_t>(y) * w + x];
-            prefix[static_cast<size_t>(y + 1) * (w + 1) + (x + 1)] =
-                prefix[static_cast<size_t>(y) * (w + 1) + (x + 1)] + rowSum;
-        }
-    }
-    std::vector<int> dilated(pixelCount, 0);
-    for (int y = 0; y < h; ++y) {
-        const int y0 = std::max(0, y - 1);
-        const int y1 = std::min(h, y + 2);
-        for (int x = 0; x < w; ++x) {
-            const int x0 = std::max(0, x - 4);
-            const int x1 = std::min(w, x + 5);
-            const int sum = prefix[y1 * (w + 1) + x1] - prefix[y0 * (w + 1) + x1] - prefix[y1 * (w + 1) + x0] +
-                            prefix[y0 * (w + 1) + x0];
-            if (sum > 0) {
-                dilated[static_cast<size_t>(y) * w + x] = 1;
+            const int xStart = std::max(0, x - radiusX);
+            const int xEnd = std::min(w - 1, x + radiusX);
+            for (int kx = xStart; kx <= xEnd; ++kx) {
+                if (mask[static_cast<size_t>(y) * w + kx] != 0) {
+                    horiz[static_cast<size_t>(y) * w + x] = 1;
+                    break;
+                }
             }
         }
     }
 
-    std::vector<RectI> candidates;
-    auto pushScaled = [&](const RectI& r) {
-        const int x1 = std::clamp(static_cast<int>(std::floor(double(r.x1) * origW / w)), 0, origW);
-        const int y1 = std::clamp(static_cast<int>(std::floor(double(r.y1) * origH / h)), 0, origH);
-        const int x2 = std::clamp(static_cast<int>(std::ceil(double(r.x2) * origW / w)), 0, origW);
-        const int y2 = std::clamp(static_cast<int>(std::ceil(double(r.y2) * origH / h)), 0, origH);
-        RectI mapped{x1, y1, x2, y2};
-        if (mapped.width() < 16 || mapped.height() < 14) {
-            return;
+    // 第二遍：垂直方向膨胀
+    for (int y = 0; y < h; ++y) {
+        const int yStart = std::max(0, y - radiusY);
+        const int yEnd = std::min(h - 1, y + radiusY);
+        for (int x = 0; x < w; ++x) {
+            for (int ky = yStart; ky <= yEnd; ++ky) {
+                if (horiz[static_cast<size_t>(ky) * w + x] != 0) {
+                    out[static_cast<size_t>(y) * w + x] = 1;
+                    break;
+                }
+            }
         }
-        // 过滤掉几乎覆盖整张图片的背景区域
-        if (mapped.area() >= static_cast<long long>(origW) * origH * 92 / 100) {
-            return;
-        }
-        candidates.push_back(mapped);
-    };
+    }
+    return out;
+}
 
-    findComponents(quantized, w, h, false, [&](const RectI& r, int count) {
-        if (r.width() < 20 || r.height() < 16 || count < 180) {
-            return;
-        }
-        const double fill = static_cast<double>(count) / std::max(1LL, r.area());
-        if (fill > 0.65) {
-            pushScaled(r);
-        }
-    });
+std::vector<BlockDetector::ComponentBox> BlockDetector::findComponents(const std::vector<int>& labels, int w, int h,
+                                                                       bool skipZero) {
+    const int total = w * h;
+    std::vector<uint8_t> seen(static_cast<size_t>(total), 0);
+    std::vector<int> queue;
+    std::vector<ComponentBox> boxes;
 
-    findComponents(dilated, w, h, true, [&](const RectI& r, int count) {
-        if (r.width() < 18 || r.height() < 14 || count < 120) {
-            return;
+    for (int seed = 0; seed < total; ++seed) {
+        if (seen[seed] || (skipZero && labels[seed] == 0)) {
+            continue;
         }
-        pushScaled(r);
-    });
+        const int target = labels[seed];
+        queue.clear();
+        queue.push_back(seed);
+        seen[seed] = 1;
 
+        int minX = seed % w;
+        int maxX = minX;
+        int minY = seed / w;
+        int maxY = minY;
+
+        size_t head = 0;
+        while (head < queue.size()) {
+            const int cur = queue[head++];
+            const int x = cur % w;
+            const int y = cur / w;
+            minX = std::min(minX, x);
+            maxX = std::max(maxX, x);
+            minY = std::min(minY, y);
+            maxY = std::max(maxY, y);
+
+            const int neighbors[4] = {
+                x > 0 ? cur - 1 : -1,
+                x + 1 < w ? cur + 1 : -1,
+                y > 0 ? cur - w : -1,
+                y + 1 < h ? cur + w : -1,
+            };
+            for (int i = 0; i < 4; ++i) {
+                const int next = neighbors[i];
+                if (next >= 0 && !seen[next] && labels[next] == target) {
+                    seen[next] = 1;
+                    queue.push_back(next);
+                }
+            }
+        }
+        boxes.push_back(ComponentBox{RectI(minX, minY, maxX + 1, maxY + 1), static_cast<int>(queue.size())});
+    }
+    return boxes;
+}
+
+RectI BlockDetector::mapToOriginal(const RectI& r, int sampleW, int sampleH, int origW, int origH) {
+    const int x1 = clampInt(static_cast<int>(std::floor(static_cast<double>(r.x1) * origW / sampleW)), 0, origW);
+    const int y1 = clampInt(static_cast<int>(std::floor(static_cast<double>(r.y1) * origH / sampleH)), 0, origH);
+    const int x2 = clampInt(static_cast<int>(std::ceil(static_cast<double>(r.x2) * origW / sampleW)), 0, origW);
+    const int y2 = clampInt(static_cast<int>(std::ceil(static_cast<double>(r.y2) * origH / sampleH)), 0, origH);
+    return RectI(x1, y1, x2, y2);
+}
+
+bool BlockDetector::isValidCandidate(const RectI& mapped, int origW, int origH) {
+    if (mapped.width() < 16 || mapped.height() < 14) {
+        return false;
+    }
+    // 过滤掉几乎覆盖整张图片的背景区域
+    const long long maxArea = static_cast<long long>(origW) * origH * 92 / 100;
+    return mapped.area() < maxArea;
+}
+
+bool BlockDetector::compareRectArea(const RectI& a, const RectI& b) {
+    return a.area() < b.area();
+}
+
+std::vector<RectI> BlockDetector::deduplicateAndSort(std::vector<RectI>& candidates) {
     // 按面积升序排序并去除高重叠重复框，使点击优先选中最紧贴的控件。
-    std::sort(candidates.begin(), candidates.end(),
-              [](const RectI& a, const RectI& b) { return a.area() < b.area(); });
+    std::sort(candidates.begin(), candidates.end(), compareRectArea);
 
     std::vector<RectI> result;
     result.reserve(candidates.size());
-    for (const auto& c : candidates) {
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const RectI& c = candidates[i];
         bool dup = false;
-        for (const auto& kept : result) {
-            if (c.iou(kept) >= kDuplicateIoU) {
+        for (size_t j = 0; j < result.size(); ++j) {
+            if (c.iou(result[j]) >= kDuplicateIoU) {
                 dup = true;
                 break;
             }
@@ -223,12 +221,69 @@ std::vector<RectI> BlockDetector::detect(Bitmap* bitmap) const {
     return result;
 }
 
+std::vector<RectI> BlockDetector::detect(Bitmap* bitmap) const {
+    if (bitmap == nullptr) {
+        return {};
+    }
+    const int origW = static_cast<int>(bitmap->GetWidth());
+    const int origH = static_cast<int>(bitmap->GetHeight());
+    if (origW < 16 || origH < 16) {
+        return {};
+    }
+
+    int w = 0;
+    int h = 0;
+    std::unique_ptr<Bitmap> scaledHolder = scaleDown(bitmap, origW, origH, w, h);
+    Bitmap* work = scaledHolder ? scaledHolder.get() : bitmap;
+
+    std::vector<int> quantized;
+    std::vector<int> edges;
+    if (!buildFeatureMaps(work, w, h, quantized, edges)) {
+        return {};
+    }
+
+    // 3. 对边缘图做 9x3 膨胀，使同一行文字或相邻控件聚合成块。
+    const std::vector<int> dilated = dilateMask(edges, w, h, 4, 1);
+
+    std::vector<RectI> candidates;
+    const std::vector<ComponentBox> colorBoxes = findComponents(quantized, w, h, false);
+    for (size_t i = 0; i < colorBoxes.size(); ++i) {
+        const RectI& r = colorBoxes[i].box;
+        const int count = colorBoxes[i].pixelCount;
+        if (r.width() < 20 || r.height() < 16 || count < 180) {
+            continue;
+        }
+        const double fill = static_cast<double>(count) / std::max(1LL, r.area());
+        if (fill > 0.65) {
+            const RectI mapped = mapToOriginal(r, w, h, origW, origH);
+            if (isValidCandidate(mapped, origW, origH)) {
+                candidates.push_back(mapped);
+            }
+        }
+    }
+
+    const std::vector<ComponentBox> edgeBoxes = findComponents(dilated, w, h, true);
+    for (size_t i = 0; i < edgeBoxes.size(); ++i) {
+        const RectI& r = edgeBoxes[i].box;
+        const int count = edgeBoxes[i].pixelCount;
+        if (r.width() < 18 || r.height() < 14 || count < 120) {
+            continue;
+        }
+        const RectI mapped = mapToOriginal(r, w, h, origW, origH);
+        if (isValidCandidate(mapped, origW, origH)) {
+            candidates.push_back(mapped);
+        }
+    }
+
+    return deduplicateAndSort(candidates);
+}
+
 const RectI* BlockDetector::hitSmallest(const std::vector<RectI>& blocks, PointI p) {
     const RectI* best = nullptr;
-    for (const auto& b : blocks) {
-        if (b.contains(p)) {
-            if (best == nullptr || b.area() < best->area()) {
-                best = &b;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        if (blocks[i].contains(p)) {
+            if (best == nullptr || blocks[i].area() < best->area()) {
+                best = &blocks[i];
             }
         }
     }

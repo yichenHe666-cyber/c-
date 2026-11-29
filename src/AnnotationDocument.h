@@ -1,8 +1,7 @@
-// 批注文档：拥有全部批注对象，负责编号、容量限制、命中测试与修改标记。
+// 批注文档：拥有全部批注对象，负责编号、容量限制、命中测试、分层绘制与修改通知。
 // 外部只能通过公有接口增删批注，保证编号和业务约束始终一致。
 #pragma once
 
-#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -13,6 +12,12 @@
 class DocumentError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
+};
+
+class DocumentObserver {
+public:
+    virtual ~DocumentObserver() = default;
+    virtual void onDocumentChanged() = 0;
 };
 
 class AnnotationDocument {
@@ -46,11 +51,14 @@ public:
     // 从上到下（后添加的在上层）查找命中的有几何形状的批注。
     Annotation* hitTest(PointI p, int tolerance) const;
 
+    // 按固定层级绘制全部批注：空洞 -> 框批注 -> 点批注 -> 选中项高亮。
+    void render(Gdiplus::Graphics& g, const ViewTransform& view, Gdiplus::Bitmap* image, int selectedId = -1) const;
+
     // 修改通知与“未保存”标记
     void notifyChanged();
     bool isDirty() const { return dirty_; }
     void markClean() { dirty_ = false; }
-    void setChangeListener(std::function<void()> listener) { listener_ = std::move(listener); }
+    void setObserver(DocumentObserver* observer) { observer_ = observer; }
 
 private:
     void renumber();
@@ -60,5 +68,5 @@ private:
     std::vector<std::unique_ptr<Annotation>> items_;
     int nextId_ = 1;
     bool dirty_ = false;
-    std::function<void()> listener_;
+    DocumentObserver* observer_ = nullptr;
 };

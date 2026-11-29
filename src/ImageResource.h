@@ -27,6 +27,9 @@ public:
     Gdiplus::Bitmap* bitmap() const { return bitmap_.get(); }
 
 private:
+    static std::unique_ptr<Gdiplus::Bitmap> cloneBitmap(Gdiplus::Bitmap* source, const char* sizeErr,
+                                                        const char* memErr);
+    static void saveBitmapAsPng(Gdiplus::Bitmap* bmp, const std::wstring& path, const char* errPrefix);
     static bool findEncoder(const wchar_t* mimeType, CLSID& out);
 
     std::unique_ptr<Gdiplus::Bitmap> bitmap_;

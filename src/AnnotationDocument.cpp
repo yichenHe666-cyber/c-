@@ -9,15 +9,15 @@ void AnnotationDocument::reset(SizeI canvas, std::wstring imagePath) {
     items_.clear();
     nextId_ = 1;
     dirty_ = false;
-    if (listener_) {
-        listener_();
+    if (observer_ != nullptr) {
+        observer_->onDocumentChanged();
     }
 }
 
 void AnnotationDocument::setNextId(int next) {
     int maxId = 0;
-    for (const auto& a : items_) {
-        maxId = std::max(maxId, a->id());
+    for (size_t i = 0; i < items_.size(); ++i) {
+        maxId = std::max(maxId, items_[i]->id());
     }
     nextId_ = std::max(next, maxId + 1);
 }
@@ -77,30 +77,61 @@ std::vector<std::unique_ptr<Annotation>> AnnotationDocument::removeAll() {
 
 Annotation* AnnotationDocument::hitTest(PointI p, int tolerance) const {
     // 点批注画在最上层，优先命中；其次是后添加的框批注。
-    for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
-        if ((*it)->kind() == AnnotationKind::Point && (*it)->hitTest(p, tolerance)) {
-            return it->get();
+    for (int i = static_cast<int>(items_.size()) - 1; i >= 0; --i) {
+        Annotation* a = items_[static_cast<size_t>(i)].get();
+        if (a->kind() == AnnotationKind::Point && a->hitTest(p, tolerance)) {
+            return a;
         }
     }
-    for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
-        if ((*it)->kind() == AnnotationKind::Region && (*it)->hitTest(p, tolerance)) {
-            return it->get();
+    for (int i = static_cast<int>(items_.size()) - 1; i >= 0; --i) {
+        Annotation* a = items_[static_cast<size_t>(i)].get();
+        if (a->kind() == AnnotationKind::Region && a->hitTest(p, tolerance)) {
+            return a;
         }
     }
     return nullptr;
 }
 
+void AnnotationDocument::render(Gdiplus::Graphics& g, const ViewTransform& view, Gdiplus::Bitmap* image,
+                                int selectedId) const {
+    const PaintContext normalCtx{g, view, image, false};
+
+    // 第一遍：大爆炸留下的空洞
+    for (size_t i = 0; i < items_.size(); ++i) {
+        items_[i]->paintHole(normalCtx);
+    }
+    // 第二遍：框批注
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const Annotation* a = items_[i].get();
+        if (a->kind() == AnnotationKind::Region && a->id() != selectedId) {
+            a->paint(normalCtx);
+        }
+    }
+    // 第三遍：点批注（总在最上层）
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const Annotation* a = items_[i].get();
+        if (a->kind() == AnnotationKind::Point && a->id() != selectedId) {
+            a->paint(normalCtx);
+        }
+    }
+    // 第四遍：选中项最后绘制
+    if (const Annotation* sel = findById(selectedId)) {
+        const PaintContext selectedCtx{g, view, image, true};
+        sel->paint(selectedCtx);
+    }
+}
+
 void AnnotationDocument::renumber() {
     int n = 1;
-    for (auto& a : items_) {
-        a->setNumber(n++);
+    for (size_t i = 0; i < items_.size(); ++i) {
+        items_[i]->setNumber(n++);
     }
 }
 
 void AnnotationDocument::notifyChanged() {
     renumber();
     dirty_ = true;
-    if (listener_) {
-        listener_();
+    if (observer_ != nullptr) {
+        observer_->onDocumentChanged();
     }
 }

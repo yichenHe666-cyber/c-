@@ -261,6 +261,49 @@ static void testStressOperations() {
     CHECK(history.undoDepth() <= CommandHistory::kMaxDepth);
 }
 
+static void testOopRefactors() {
+    class CountingObserver : public DocumentObserver {
+    public:
+        int count = 0;
+        void onDocumentChanged() override { ++count; }
+    };
+
+    CountingObserver observer;
+    AnnotationDocument doc;
+    doc.setObserver(&observer);
+    doc.reset(SizeI(200, 100), L"");
+    CHECK(observer.count == 1);
+
+    auto p = std::make_unique<PointAnnotation>(doc.allocateId(), PointI(10, 20), L"点");
+    const int pointId = p->id();
+    doc.insert(0, std::move(p));
+    CHECK(observer.count == 2);
+    CHECK(doc.at(0)->detailText().find(L"(10, 20)") != std::wstring::npos);
+    CHECK(!doc.at(0)->canResetMovement());
+    CHECK(doc.at(0)->displacement() == 0.0);
+
+    auto r = std::make_unique<RegionAnnotation>(doc.allocateId(), RectI(10, 10, 50, 50), L"框");
+    r->moveTarget(30, 40, doc.canvas());
+    CHECK(r->isMoved());
+    CHECK(r->canResetMovement());
+    CHECK(r->displacement() > 49.0 && r->displacement() < 51.0);
+    CHECK(r->detailText().find(L"位移(+30,+40)") != std::wstring::npos);
+    r->resetMovement();
+    CHECK(!r->isMoved());
+    CHECK(!r->canResetMovement());
+
+    doc.remove(pointId);
+    CHECK(observer.count == 3);
+
+    CHECK(PointI(-5, 150).clamped(SizeI(200, 100)) == PointI(0, 99));
+    CHECK(RectI(-10, -10, 30, 30).keptInside(SizeI(200, 100)) == RectI(0, 0, 40, 40));
+    CHECK(RectI(-10, 20, 250, 120).clamped(SizeI(200, 100)) == RectI(0, 20, 200, 100));
+
+    CHECK(TextUtil::trim(L" \u3000abc\t\n") == L"abc");
+    CHECK(TextUtil::toLower(L"AbC.EHPROJ") == L"abc.ehproj");
+    CHECK(FileUtil::extensionOf(L"C:\\dir\\demo.EHProj") == L".ehproj");
+}
+
 int main() {
     testJson();
     testDocumentAndCommands();
@@ -268,6 +311,7 @@ int main() {
     testStatistics();
     testBlockDetectorAndPreview();
     testStressOperations();
+    testOopRefactors();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -1,7 +1,11 @@
 #include "Json.h"
 
-#include <charconv>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 
 JsonValue JsonValue::array() {
     JsonValue v;
@@ -64,35 +68,37 @@ void JsonValue::push(JsonValue value) {
     items_.push_back(std::move(value));
 }
 
-bool JsonValue::has(const std::string& key) const {
+int JsonValue::findKeyIndex(const std::string& key) const {
     if (type_ != Type::Object) {
-        return false;
+        return -1;
     }
-    for (const auto& k : keys_) {
-        if (k == key) {
-            return true;
+    for (size_t i = 0; i < keys_.size(); ++i) {
+        if (keys_[i] == key) {
+            return static_cast<int>(i);
         }
     }
-    return false;
+    return -1;
+}
+
+bool JsonValue::has(const std::string& key) const {
+    return findKeyIndex(key) >= 0;
 }
 
 const JsonValue& JsonValue::get(const std::string& key) const {
     requireType(Type::Object, "an object");
-    for (size_t i = 0; i < keys_.size(); ++i) {
-        if (keys_[i] == key) {
-            return items_[i];
-        }
+    const int idx = findKeyIndex(key);
+    if (idx >= 0) {
+        return items_[static_cast<size_t>(idx)];
     }
     throw JsonError("missing JSON key: " + key);
 }
 
 JsonValue& JsonValue::set(const std::string& key, JsonValue value) {
     requireType(Type::Object, "an object");
-    for (size_t i = 0; i < keys_.size(); ++i) {
-        if (keys_[i] == key) {
-            items_[i] = std::move(value);
-            return items_[i];
-        }
+    const int idx = findKeyIndex(key);
+    if (idx >= 0) {
+        items_[static_cast<size_t>(idx)] = std::move(value);
+        return items_[static_cast<size_t>(idx)];
     }
     keys_.push_back(key);
     items_.push_back(std::move(value));
@@ -100,29 +106,32 @@ JsonValue& JsonValue::set(const std::string& key, JsonValue value) {
 }
 
 std::string JsonValue::stringOr(const std::string& key, const std::string& fallback) const {
-    if (!has(key) || !get(key).isString()) {
+    const int idx = findKeyIndex(key);
+    if (idx < 0 || !items_[static_cast<size_t>(idx)].isString()) {
         return fallback;
     }
-    return get(key).string_;
+    return items_[static_cast<size_t>(idx)].string_;
 }
 
 double JsonValue::numberOr(const std::string& key, double fallback) const {
-    if (!has(key) || !get(key).isNumber()) {
+    const int idx = findKeyIndex(key);
+    if (idx < 0 || !items_[static_cast<size_t>(idx)].isNumber()) {
         return fallback;
     }
-    return get(key).number_;
+    return items_[static_cast<size_t>(idx)].number_;
 }
 
 bool JsonValue::boolOr(const std::string& key, bool fallback) const {
-    if (!has(key) || !get(key).isBool()) {
+    const int idx = findKeyIndex(key);
+    if (idx < 0 || !items_[static_cast<size_t>(idx)].isBool()) {
         return fallback;
     }
-    return get(key).bool_;
+    return items_[static_cast<size_t>(idx)].bool_;
 }
 
 // ------------------------------------------------------------------ 序列化
 
-static void appendEscaped(std::string& out, const std::string& s) {
+void JsonValue::appendEscaped(std::string& out, const std::string& s) {
     out.push_back('"');
     for (unsigned char c : s) {
         switch (c) {
@@ -147,7 +156,7 @@ static void appendEscaped(std::string& out, const std::string& s) {
     out.push_back('"');
 }
 
-static void appendNumber(std::string& out, double n) {
+void JsonValue::appendNumber(std::string& out, double n) {
     if (!std::isfinite(n)) {
         out += "null";  // JSON 不支持 NaN/Inf
         return;
@@ -156,12 +165,13 @@ static void appendNumber(std::string& out, double n) {
         out += std::to_string(static_cast<long long>(n));
         return;
     }
-    char buf[64];
-    auto res = std::to_chars(buf, buf + sizeof(buf), n);
-    out.append(buf, res.ptr);
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << std::setprecision(15) << n;
+    out += oss.str();
 }
 
-static void appendIndent(std::string& out, int indent, int depth) {
+void JsonValue::appendIndent(std::string& out, int indent, int depth) {
     if (indent > 0) {
         out.push_back('\n');
         out.append(static_cast<size_t>(indent * depth), ' ');
@@ -219,11 +229,9 @@ std::string JsonValue::dump(int indent) const {
 
 // ------------------------------------------------------------------ 解析
 
-namespace {
-
-class Parser {
+class JsonParser {
 public:
-    explicit Parser(const std::string& text) : s_(text) {}
+    explicit JsonParser(const std::string& text) : s_(text) {}
 
     JsonValue parseDocument() {
         // 跳过 UTF-8 BOM
@@ -242,7 +250,7 @@ public:
 private:
     static constexpr int kMaxDepth = 256;
 
-    [[noreturn]] void fail(const std::string& message) const { throw JsonError(message, pos_); }
+    void fail(const std::string& message) const { throw JsonError(message, pos_); }
 
     void skipSpace() {
         while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' || s_[pos_] == '\r')) {
@@ -251,6 +259,8 @@ private:
     }
 
     char peek() const { return pos_ < s_.size() ? s_[pos_] : '\0'; }
+
+    static bool isDigit(char c) { return c >= '0' && c <= '9'; }
 
     void expectLiteral(const char* literal) {
         for (const char* p = literal; *p; ++p) {
@@ -288,10 +298,11 @@ private:
             expectLiteral("null");
             return JsonValue();
         }
-        if (c == '-' || (c >= '0' && c <= '9')) {
+        if (c == '-' || isDigit(c)) {
             return JsonValue(parseNumber());
         }
         fail("unexpected character");
+        return JsonValue();
     }
 
     JsonValue parseObject(int depth) {
@@ -355,18 +366,18 @@ private:
         if (peek() == '-') {
             ++pos_;
         }
-        if (!(peek() >= '0' && peek() <= '9')) {
+        if (!isDigit(peek())) {
             fail("invalid number");
         }
-        while (peek() >= '0' && peek() <= '9') {
+        while (isDigit(peek())) {
             ++pos_;
         }
         if (peek() == '.') {
             ++pos_;
-            if (!(peek() >= '0' && peek() <= '9')) {
+            if (!isDigit(peek())) {
                 fail("invalid fraction");
             }
-            while (peek() >= '0' && peek() <= '9') {
+            while (isDigit(peek())) {
                 ++pos_;
             }
         }
@@ -375,16 +386,18 @@ private:
             if (peek() == '+' || peek() == '-') {
                 ++pos_;
             }
-            if (!(peek() >= '0' && peek() <= '9')) {
+            if (!isDigit(peek())) {
                 fail("invalid exponent");
             }
-            while (peek() >= '0' && peek() <= '9') {
+            while (isDigit(peek())) {
                 ++pos_;
             }
         }
-        double value = 0.0;
-        auto res = std::from_chars(s_.data() + start, s_.data() + pos_, value);
-        if (res.ec != std::errc()) {
+        const std::string token = s_.substr(start, pos_ - start);
+        errno = 0;
+        char* endPtr = nullptr;
+        const double value = std::strtod(token.c_str(), &endPtr);
+        if (errno == ERANGE || endPtr != token.c_str() + token.size() || !std::isfinite(value)) {
             fail("number out of range");
         }
         return value;
@@ -484,8 +497,6 @@ private:
     size_t pos_ = 0;
 };
 
-}  // namespace
-
 JsonValue JsonValue::parse(const std::string& text) {
-    return Parser(text).parseDocument();
+    return JsonParser(text).parseDocument();
 }

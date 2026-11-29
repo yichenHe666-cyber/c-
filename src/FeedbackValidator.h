@@ -16,8 +16,8 @@ struct ValidationIssue {
 
 class FeedbackValidator {
 public:
-    static constexpr double kDuplicateIoU = 0.8;    // 两个框重叠超过 80% 视为重复框选
-    static constexpr double kMinScale = 0.2;        // 大爆炸缩放比例的合理范围
+    static constexpr double kDuplicateIoU = 0.8;  // 两个框重叠超过 80% 视为重复框选
+    static constexpr double kMinScale = 0.2;      // 大爆炸缩放比例的合理范围
     static constexpr double kMaxScale = 5.0;
 
     std::vector<ValidationIssue> validate(const AnnotationDocument& doc) const;
@@ -27,6 +27,5 @@ public:
 
 private:
     void checkEach(const AnnotationDocument& doc, std::vector<ValidationIssue>& out) const;
-    void checkRegion(const RegionAnnotation& r, SizeI canvas, std::vector<ValidationIssue>& out) const;
     void checkCrossRules(const AnnotationDocument& doc, std::vector<ValidationIssue>& out) const;
 };

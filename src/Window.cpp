@@ -45,7 +45,7 @@ LRESULT Window::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 void Window::onUnhandledException(const char* what) {
-    std::wstring message = L"操作失败：" + text::toWide(what ? what : "unknown error");
+    const std::wstring message = L"操作失败：" + TextUtil::toWide(what ? what : "unknown error");
     MessageBoxW(hwnd_, message.c_str(), L"EditHere Lite", MB_OK | MB_ICONWARNING);
 }
 

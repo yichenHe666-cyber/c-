@@ -8,8 +8,6 @@
 
 #include "TextUtil.h"
 
-namespace {
-
 class GdiplusSession {
 public:
     GdiplusSession() {
@@ -23,6 +21,7 @@ public:
     }
     GdiplusSession(const GdiplusSession&) = delete;
     GdiplusSession& operator=(const GdiplusSession&) = delete;
+
     bool ok() const { return ok_; }
 
 private:
@@ -30,87 +29,106 @@ private:
     bool ok_ = false;
 };
 
-void openInitialArgument(MainWindow& win) {
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv == nullptr) {
-        return;
-    }
-    struct Guard {
-        LPWSTR* ptr;
-        ~Guard() { LocalFree(ptr); }
-    } guard{argv};
-
-    if (argc < 2) {
-        return;
-    }
-    const std::wstring path = argv[1];
-    const size_t dot = path.find_last_of(L'.');
-    std::wstring ext = dot == std::wstring::npos ? L"" : path.substr(dot);
-    for (wchar_t& c : ext) {
-        c = static_cast<wchar_t>(towlower(c));
-    }
-    try {
-        if (ext == L".ehproj") {
-            win.openProjectFile(path);
-        } else {
-            win.openImageFile(path);
+class CommandLineArgs {
+public:
+    CommandLineArgs() { argv_ = CommandLineToArgvW(GetCommandLineW(), &argc_); }
+    ~CommandLineArgs() {
+        if (argv_ != nullptr) {
+            LocalFree(argv_);
         }
-    } catch (const std::exception& e) {
-        const std::wstring msg = L"无法打开启动参数指定的文件：\r\n" + text::toWide(e.what());
-        MessageBoxW(win.hwnd(), msg.c_str(), L"EditHere Lite", MB_OK | MB_ICONWARNING);
     }
-}
+    CommandLineArgs(const CommandLineArgs&) = delete;
+    CommandLineArgs& operator=(const CommandLineArgs&) = delete;
 
-}  // namespace
+    int count() const { return argc_; }
+    const wchar_t* at(int index) const { return (argv_ != nullptr && index >= 0 && index < argc_) ? argv_[index] : nullptr; }
 
-int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int cmdShow) {
-    SetProcessDPIAware();
+private:
+    int argc_ = 0;
+    LPWSTR* argv_ = nullptr;
+};
 
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES};
-    InitCommonControlsEx(&icc);
+class Application {
+public:
+    int run(HINSTANCE instance, int cmdShow) {
+        SetProcessDPIAware();
 
-    GdiplusSession gdiplus;
-    if (!gdiplus.ok()) {
-        MessageBoxW(nullptr, L"初始化 GDI+ 图形引擎失败。", L"EditHere Lite", MB_OK | MB_ICONERROR);
-        return 1;
-    }
+        INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES};
+        InitCommonControlsEx(&icc);
 
-    MainWindow mainWindow;
-    if (!mainWindow.createMain(instance, cmdShow)) {
-        MessageBoxW(nullptr, L"创建主窗口失败。", L"EditHere Lite", MB_OK | MB_ICONERROR);
-        return 1;
-    }
+        GdiplusSession gdiplus;
+        if (!gdiplus.ok()) {
+            MessageBoxW(nullptr, L"初始化 GDI+ 图形引擎失败。", L"EditHere Lite", MB_OK | MB_ICONERROR);
+            return 1;
+        }
 
-    openInitialArgument(mainWindow);
+        if (!mainWindow_.createMain(instance, cmdShow)) {
+            MessageBoxW(nullptr, L"创建主窗口失败。", L"EditHere Lite", MB_OK | MB_ICONERROR);
+            return 1;
+        }
 
-    MSG msg{};
-    const HACCEL accel = mainWindow.acceleratorTable();
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        const HWND focus = GetFocus();
-        const bool inCommentEdit = (focus == mainWindow.commentEditHwnd());
+        openStartupFile();
 
-        if (msg.message == WM_KEYDOWN && !inCommentEdit) {
-            const bool noMod = !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000);
-            if (noMod && msg.wParam >= '1' && msg.wParam <= '5') {
-                mainWindow.setTool(static_cast<Tool>(msg.wParam - '1'));
+        MSG msg{};
+        const HACCEL accel = mainWindow_.acceleratorTable();
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            const bool inCommentEdit = (GetFocus() == mainWindow_.commentEditHwnd());
+            if (!inCommentEdit && handleToolHotkey(msg)) {
                 continue;
             }
+            if (accel != nullptr && !(inCommentEdit && isEditControlKey(msg)) &&
+                TranslateAcceleratorW(mainWindow_.hwnd(), accel, &msg)) {
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
-
-        const bool isEditControlKey =
-            msg.message == WM_KEYDOWN &&
-            (msg.wParam == VK_DELETE ||
-             ((GetKeyState(VK_CONTROL) & 0x8000) &&
-              (msg.wParam == 'Z' || msg.wParam == 'Y' || msg.wParam == 'C' || msg.wParam == 'X' ||
-               msg.wParam == 'V' || msg.wParam == 'A')));
-
-        if (accel != nullptr && !(inCommentEdit && isEditControlKey) &&
-            TranslateAcceleratorW(mainWindow.hwnd(), accel, &msg)) {
-            continue;
-        }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        return static_cast<int>(msg.wParam);
     }
-    return static_cast<int>(msg.wParam);
+
+private:
+    void openStartupFile() {
+        CommandLineArgs args;
+        if (args.count() < 2) {
+            return;
+        }
+        try {
+            mainWindow_.openFileByPath(args.at(1));
+        } catch (const std::exception& e) {
+            const std::wstring msg = L"无法打开启动参数指定的文件：\r\n" + TextUtil::toWide(e.what());
+            MessageBoxW(mainWindow_.hwnd(), msg.c_str(), L"EditHere Lite", MB_OK | MB_ICONWARNING);
+        }
+    }
+
+    bool handleToolHotkey(const MSG& msg) {
+        if (msg.message != WM_KEYDOWN) {
+            return false;
+        }
+        const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        if (!ctrlDown && !altDown && msg.wParam >= '1' && msg.wParam <= '5') {
+            mainWindow_.setTool(static_cast<Tool>(msg.wParam - '1'));
+            return true;
+        }
+        return false;
+    }
+
+    static bool isEditControlKey(const MSG& msg) {
+        if (msg.message != WM_KEYDOWN) {
+            return false;
+        }
+        if (msg.wParam == VK_DELETE) {
+            return true;
+        }
+        const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        return ctrlDown && (msg.wParam == 'Z' || msg.wParam == 'Y' || msg.wParam == 'C' ||
+                            msg.wParam == 'X' || msg.wParam == 'V' || msg.wParam == 'A');
+    }
+
+    MainWindow mainWindow_;
+};
+
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int cmdShow) {
+    Application app;
+    return app.run(instance, cmdShow);
 }
