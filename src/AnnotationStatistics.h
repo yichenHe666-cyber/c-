@@ -14,6 +14,9 @@ public:
     int regionCount() const { return regions_; }
     int movedCount() const { return moved_; }
     int globalCount() const { return globals_; }
+    int arrowCount() const { return arrows_; }
+    int brushCount() const { return brushes_; }
+    int mosaicCount() const { return mosaics_; }
     int emptyCommentCount() const { return emptyComments_; }
     double averageCommentLength() const { return avgCommentLength_; }
     // 所有框（源区域）的并集占画布面积的比例，重叠部分只算一次。
@@ -38,6 +41,9 @@ private:
     int regions_ = 0;
     int moved_ = 0;
     int globals_ = 0;
+    int arrows_ = 0;
+    int brushes_ = 0;
+    int mosaics_ = 0;
     int emptyComments_ = 0;
     double avgCommentLength_ = 0.0;
     double coverage_ = 0.0;

@@ -12,7 +12,7 @@
 #include "ImageResource.h"
 #include "Window.h"
 
-enum class Tool { Select, Point, Region, SmartRegion, Explode };
+enum class Tool { Select, Point, Region, SmartRegion, Explode, Arrow, Brush, Mosaic };
 
 class CanvasListener {
 public:
@@ -49,17 +49,29 @@ public:
     void clearSmartBlockCache();
     void invalidateImageCache();
     void setDpi(UINT dpi);
+    void setSmartSensitivity(BlockDetector::Sensitivity sensitivity);
+    BlockDetector::Sensitivity smartSensitivity() const { return smartSensitivity_; }
 
 protected:
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) override;
 
 private:
-    enum class Drag { None, CreateRegion, MovePoint, MoveRegion, ResizeRegion, Pan };
+    enum class Drag {
+        None,
+        CreateRegion,
+        CreateArrow,
+        CreateBrush,
+        CreateMosaic,
+        MoveAnnotation,
+        MoveRegion,
+        ResizeRegion,
+        Pan
+    };
 
     void paint();
     void paintScene(Gdiplus::Graphics& g, int width, int height);
     void drawBaseImage(Gdiplus::Graphics& g, int viewW, int viewH, const Gdiplus::RectF& imgRect);
-    void onButtonDown(int x, int y, bool middle);
+    void onButtonDown(int x, int y, bool middle, bool shiftDown);
     void onMouseMove(int x, int y);
     void onButtonUp(int x, int y);
     void onKeyDown(WPARAM key);
@@ -67,8 +79,12 @@ private:
 
     void addNewAnnotation(std::unique_ptr<Annotation> annotation);
     void createPointAt(PointI p);
-    void createSmartRegionAt(PointI imgPt);
+    void createSmartRegionAt(PointI imgPt, bool shiftDown);
+    bool commitSmartSelection();
     void createRegion(const RectI& rect);
+    void createArrow(PointI start, PointI end);
+    void createBrush(std::vector<PointI> points);
+    void createMosaic(const RectI& rect);
     void startSelectOrExplodeDrag(PointI imgPt);
     void updateSmartHover(int x, int y);
     void beginEdit(Annotation* a, Drag drag);
@@ -94,11 +110,14 @@ private:
     std::vector<RectI> smartBlocks_;
     bool smartBlocksReady_ = false;
     int hoverBlockIndex_ = -1;
+    std::vector<int> smartSelectedIndices_;
+    BlockDetector::Sensitivity smartSensitivity_ = BlockDetector::Sensitivity::Medium;
 
     Drag drag_ = Drag::None;
     POINT dragScreen_{};
     PointI dragImage_;
     PointI lastImage_;
+    std::vector<PointI> brushDraft_;
     RegionAnnotation::Handle handle_ = RegionAnnotation::Handle::None;
     std::unique_ptr<Annotation> before_;  // 拖动开始前的快照，用于生成撤销命令
     bool dragChanged_ = false;

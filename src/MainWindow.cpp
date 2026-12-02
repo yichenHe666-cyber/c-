@@ -9,6 +9,7 @@
 
 #include "AnnotationStatistics.h"
 #include "FeedbackValidator.h"
+#include "ScreenCapture.h"
 #include "Serialization.h"
 #include "TextUtil.h"
 #include "Win32Helper.h"
@@ -96,6 +97,7 @@ void MainWindow::createMenus() {
 
     HMENU fileMenu = CreatePopupMenu();
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_OPEN_IMAGE, L"打开图片(&O)...\tCtrl+O");
+    AppendMenuW(fileMenu, MF_STRING, ID_FILE_CAPTURE_SCREEN, L"区域截图(&S)...\tAlt+Shift+2");
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_PASTE_IMAGE, L"粘贴剪贴板图片(&P)\tCtrl+V");
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_NEW_SAMPLE, L"新建示例画布(&N)\tCtrl+N");
     AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
@@ -127,6 +129,15 @@ void MainWindow::createMenus() {
     AppendMenuW(toolMenu, MF_STRING, ID_TOOL_REGION, L"框批注(&R)\t3");
     AppendMenuW(toolMenu, MF_STRING, ID_TOOL_SMART, L"智能选块(&B)\t4");
     AppendMenuW(toolMenu, MF_STRING, ID_TOOL_EXPLODE, L"大爆炸布局移动(&E)\t5");
+    AppendMenuW(toolMenu, MF_STRING, ID_TOOL_ARROW, L"箭头批注(&A)\t6");
+    AppendMenuW(toolMenu, MF_STRING, ID_TOOL_BRUSH, L"画笔批注(&K)\t7");
+    AppendMenuW(toolMenu, MF_STRING, ID_TOOL_MOSAIC, L"马赛克打码(&M)\t8");
+    AppendMenuW(toolMenu, MF_SEPARATOR, 0, nullptr);
+    HMENU sensMenu = CreatePopupMenu();
+    AppendMenuW(sensMenu, MF_STRING, ID_SMART_SENS_LOW, L"低（大块合并）");
+    AppendMenuW(sensMenu, MF_STRING, ID_SMART_SENS_MEDIUM, L"中（默认平衡）");
+    AppendMenuW(sensMenu, MF_STRING, ID_SMART_SENS_HIGH, L"高（精细小控件）");
+    AppendMenuW(toolMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(sensMenu), L"智能选块灵敏度(&N)");
     AppendMenuW(toolMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(toolMenu, MF_STRING, ID_VIEW_ZOOM_IN, L"放大(&I)\tCtrl++");
     AppendMenuW(toolMenu, MF_STRING, ID_VIEW_ZOOM_OUT, L"缩小(&O)\tCtrl+-");
@@ -171,10 +182,11 @@ void MainWindow::recreateFonts() {
                                 L"Microsoft YaHei UI");
     const HWND regularControls[] = {
         btnToolSelect_, btnToolPoint_, btnToolRegion_, btnToolSmart_, btnToolExplode_,
-        btnFit_,        btnZoomIn_,    btnZoomOut_,    btnUndo_,      btnRedo_,
-        btnAddGlobal_,  btnDelete_,    btnResetMove_,  btnClear_,     listBox_,
-        lblDetail_,     commentEdit_,  btnSaveComment_, btnValidate_, btnStats_,
-        btnCopyJson_,   btnExportJson_, btnSaveProj_,   statusBar_,
+        btnToolArrow_,  btnToolBrush_, btnToolMosaic_, btnFit_,       btnZoomIn_,
+        btnZoomOut_,    btnUndo_,      btnRedo_,       btnAddGlobal_, btnDelete_,
+        btnResetMove_,  btnClear_,     listBox_,       lblDetail_,    commentEdit_,
+        btnSaveComment_, btnValidate_, btnStats_,      btnCopyJson_,  btnExportJson_,
+        btnSaveProj_,   statusBar_,
     };
     const HWND boldControls[] = {lblTools_, lblList_, lblComment_};
     if (newUi != nullptr) {
@@ -210,10 +222,13 @@ void MainWindow::createControls(HINSTANCE instance) {
 
     lblTools_ = createLabel(L"工具模式", true);
     btnToolSelect_ = createButton(L"选择 [1]", ID_TOOL_SELECT);
-    btnToolPoint_ = createButton(L"点批注 [2]", ID_TOOL_POINT);
-    btnToolRegion_ = createButton(L"框批注 [3]", ID_TOOL_REGION);
-    btnToolSmart_ = createButton(L"智能选块 [4]", ID_TOOL_SMART);
+    btnToolPoint_ = createButton(L"点 [2]", ID_TOOL_POINT);
+    btnToolRegion_ = createButton(L"框 [3]", ID_TOOL_REGION);
+    btnToolSmart_ = createButton(L"选块 [4]", ID_TOOL_SMART);
     btnToolExplode_ = createButton(L"大爆炸 [5]", ID_TOOL_EXPLODE);
+    btnToolArrow_ = createButton(L"箭头 [6]", ID_TOOL_ARROW);
+    btnToolBrush_ = createButton(L"画笔 [7]", ID_TOOL_BRUSH);
+    btnToolMosaic_ = createButton(L"打码 [8]", ID_TOOL_MOSAIC);
 
     btnFit_ = createButton(L"适应", ID_VIEW_FIT);
     btnZoomIn_ = createButton(L"放大", ID_VIEW_ZOOM_IN);
@@ -255,6 +270,7 @@ void MainWindow::createControls(HINSTANCE instance) {
                                  hwnd(), nullptr, instance, nullptr);
     SendMessageW(statusBar_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
     syncToolButtons();
+    syncSmartSensitivityMenu();
 }
 
 void MainWindow::layoutRow(const std::vector<HWND>& controls, int x, int& y, int width, int height, int gap) {
@@ -302,8 +318,8 @@ void MainWindow::layoutControls(int width, int height) {
 
     MoveWindow(lblTools_, px, y, pw, lblH, TRUE);
     y += lblH + smallGap;
-    layoutRow({btnToolSelect_, btnToolPoint_, btnToolRegion_}, px, y, pw, btnH, gap);
-    layoutRow({btnToolSmart_, btnToolExplode_}, px, y, pw, btnH, gap);
+    layoutRow({btnToolSelect_, btnToolPoint_, btnToolRegion_, btnToolSmart_}, px, y, pw, btnH, gap);
+    layoutRow({btnToolExplode_, btnToolArrow_, btnToolBrush_, btnToolMosaic_}, px, y, pw, btnH, gap);
     layoutRow({btnFit_, btnZoomIn_, btnZoomOut_, btnUndo_, btnRedo_}, px, y, pw, btnH, gap);
     layoutRow({btnAddGlobal_, btnDelete_, btnResetMove_, btnClear_}, px, y, pw, btnH, gap);
 
@@ -443,15 +459,26 @@ void MainWindow::updateToolButton(HWND btn, const wchar_t* name, Tool target, To
 void MainWindow::syncToolButtons() {
     const Tool t = canvas_.tool();
     updateToolButton(btnToolSelect_, L"选择 [1]", Tool::Select, t);
-    updateToolButton(btnToolPoint_, L"点批注 [2]", Tool::Point, t);
-    updateToolButton(btnToolRegion_, L"框批注 [3]", Tool::Region, t);
-    updateToolButton(btnToolSmart_, L"智能选块 [4]", Tool::SmartRegion, t);
+    updateToolButton(btnToolPoint_, L"点 [2]", Tool::Point, t);
+    updateToolButton(btnToolRegion_, L"框 [3]", Tool::Region, t);
+    updateToolButton(btnToolSmart_, L"选块 [4]", Tool::SmartRegion, t);
     updateToolButton(btnToolExplode_, L"大爆炸 [5]", Tool::Explode, t);
+    updateToolButton(btnToolArrow_, L"箭头 [6]", Tool::Arrow, t);
+    updateToolButton(btnToolBrush_, L"画笔 [7]", Tool::Brush, t);
+    updateToolButton(btnToolMosaic_, L"打码 [8]", Tool::Mosaic, t);
 
     if (menuBar_ != nullptr) {
-        CheckMenuRadioItem(menuBar_, ID_TOOL_SELECT, ID_TOOL_EXPLODE,
+        CheckMenuRadioItem(menuBar_, ID_TOOL_SELECT, ID_TOOL_MOSAIC,
                            ID_TOOL_SELECT + static_cast<UINT>(t), MF_BYCOMMAND);
     }
+}
+
+void MainWindow::syncSmartSensitivityMenu() {
+    if (menuBar_ == nullptr) {
+        return;
+    }
+    const UINT id = ID_SMART_SENS_LOW + static_cast<UINT>(canvas_.smartSensitivity());
+    CheckMenuRadioItem(menuBar_, ID_SMART_SENS_LOW, ID_SMART_SENS_HIGH, id, MF_BYCOMMAND);
 }
 
 void MainWindow::updateTitleAndStatus() {
@@ -623,6 +650,10 @@ void MainWindow::enableSessionPersistence(const std::wstring& appDataDir) {
     SetTimer(hwnd(), kAutoSaveTimerId, kAutoSaveIntervalMs, nullptr);
 }
 
+void MainWindow::enableGlobalHotKey() {
+    RegisterHotKey(hwnd(), kCaptureHotKeyId, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, '2');
+}
+
 bool MainWindow::promptRecoveryIfAvailable() {
     if (!autoSave_ || !autoSave_->hasRecovery()) {
         return false;
@@ -754,6 +785,36 @@ void MainWindow::cmdOpenImage() {
     if (!path.empty()) {
         openImageFile(path);
     }
+}
+
+void MainWindow::cmdCaptureScreen() {
+    if (!confirmDiscardChanges()) {
+        return;
+    }
+    const bool wasVisible = IsWindowVisible(hwnd()) != FALSE;
+    const bool wasMinimized = IsIconic(hwnd()) != FALSE;
+    if (wasVisible) {
+        ShowWindow(hwnd(), SW_HIDE);
+        Sleep(150);
+    }
+    std::unique_ptr<Gdiplus::Bitmap> captured;
+    try {
+        captured = ScreenCapture::captureRegion(nullptr);
+    } catch (...) {
+        captured.reset();
+    }
+    if (wasVisible) {
+        ShowWindow(hwnd(), wasMinimized ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(hwnd());
+    }
+    if (!captured) {
+        setStatus(L"已取消区域截图");
+        return;
+    }
+    image_.loadFromBitmap(std::move(captured));
+    const SizeI sz = image_.size();
+    resetWorkspace(sz, L"", CanvasSource::Clipboard,
+                   L"已截图（" + std::to_wstring(sz.width) + L"×" + std::to_wstring(sz.height) + L"），可直接批注");
 }
 
 void MainWindow::cmdPasteImage() {
@@ -971,13 +1032,14 @@ void MainWindow::cmdShowStats() {
 void MainWindow::cmdShowUsage() {
     const wchar_t* text =
         L"EditHere Lite (C++ 原生桌面版) 操作指南：\r\n\r\n"
-        L"1. 打开图片(Ctrl+O)、从剪贴板粘贴(Ctrl+V)、拖入图片，或新建示例画布(Ctrl+N)。\r\n"
+        L"1. 打开图片(Ctrl+O)、区域截图(Alt+Shift+2)、从剪贴板粘贴(Ctrl+V)、拖入图片，或新建示例画布(Ctrl+N)。\r\n"
         L"2. 选择工具模式：\r\n"
         L"   [1] 选择：选中批注、拖动移动、拖拽空白处平移画布，方向键微调（Shift+方向键 10px）。\r\n"
         L"   [2] 点批注：单击图中位置添加指向点。\r\n"
         L"   [3] 框批注：按住左键拖出矩形区域。\r\n"
-        L"   [4] 智能选块：移动鼠标自动识别按钮/卡片/文字块，单击直接框选。\r\n"
+        L"   [4] 智能选块：移动鼠标识别控件，单击框选；Shift+单击多选后按 Enter（或松开 Shift 单击）合并。\r\n"
         L"   [5] 大爆炸：拖动框批注改变目标位置或拖动四角缩放，示意期望布局。\r\n"
+        L"   [6] 箭头：拖拽绘制指向箭头；[7] 画笔：自由手绘；[8] 马赛克：敏感信息打码（导出时脱敏）。\r\n"
         L"3. 在右侧填写修改意见（切换批注或 Ctrl+Enter 自动保存），支持全局意见(Ctrl+G)。\r\n"
         L"4. 缩放视图：Ctrl+滚轮、Ctrl++ / Ctrl+- / Ctrl+0 适应窗口；按住空格或中键拖拽平移。\r\n"
         L"5. 规则校验(F5)、统计报告(F6)、导出 feedback-minimal-4 JSON(Ctrl+E) 或保存 .ehproj 项目(Ctrl+S)。";
@@ -1044,6 +1106,7 @@ void MainWindow::onCommand(WORD id, WORD notifyCode) {
 
     switch (id) {
         case ID_FILE_OPEN_IMAGE: cmdOpenImage(); break;
+        case ID_FILE_CAPTURE_SCREEN: cmdCaptureScreen(); break;
         case ID_FILE_PASTE_IMAGE: cmdPasteImage(); break;
         case ID_FILE_NEW_SAMPLE: openSampleCanvas(); break;
         case ID_FILE_OPEN_PROJECT: cmdOpenProject(); break;
@@ -1076,6 +1139,22 @@ void MainWindow::onCommand(WORD id, WORD notifyCode) {
         case ID_TOOL_REGION: setTool(Tool::Region); break;
         case ID_TOOL_SMART: setTool(Tool::SmartRegion); break;
         case ID_TOOL_EXPLODE: setTool(Tool::Explode); break;
+        case ID_TOOL_ARROW: setTool(Tool::Arrow); break;
+        case ID_TOOL_BRUSH: setTool(Tool::Brush); break;
+        case ID_TOOL_MOSAIC: setTool(Tool::Mosaic); break;
+
+        case ID_SMART_SENS_LOW:
+            canvas_.setSmartSensitivity(BlockDetector::Sensitivity::Low);
+            syncSmartSensitivityMenu();
+            break;
+        case ID_SMART_SENS_MEDIUM:
+            canvas_.setSmartSensitivity(BlockDetector::Sensitivity::Medium);
+            syncSmartSensitivityMenu();
+            break;
+        case ID_SMART_SENS_HIGH:
+            canvas_.setSmartSensitivity(BlockDetector::Sensitivity::High);
+            syncSmartSensitivityMenu();
+            break;
 
         case ID_VIEW_ZOOM_IN:
             canvas_.zoomBy(1.2);
@@ -1137,6 +1216,11 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 performAutoSave();
             }
             return 0;
+        case WM_HOTKEY:
+            if (static_cast<int>(wParam) == kCaptureHotKeyId) {
+                cmdCaptureScreen();
+            }
+            return 0;
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
             mmi->ptMinTrackSize.x = dp(760);
@@ -1157,6 +1241,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         case WM_DESTROY:
+            UnregisterHotKey(hwnd(), kCaptureHotKeyId);
             KillTimer(hwnd(), kAutoSaveTimerId);
             PostQuitMessage(0);
             return 0;

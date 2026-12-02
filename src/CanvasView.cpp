@@ -47,6 +47,7 @@ void CanvasView::setTool(Tool tool) {
     cancelInteraction();
     tool_ = tool;
     hoverBlockIndex_ = -1;
+    smartSelectedIndices_.clear();
     if (tool_ == Tool::SmartRegion) {
         ensureSmartBlocks();
     }
@@ -54,8 +55,11 @@ void CanvasView::setTool(Tool tool) {
         L"选择：点击批注选中，拖动可移动，拖动空白处平移画布",
         L"点批注：在图中单击添加一个指向点",
         L"框批注：按住左键拖出要修改的区域",
-        L"智能选块：移动鼠标高亮界面控件，单击自动生成框批注",
+        L"智能选块：单击框选，Shift+单击多选，Enter 或松开 Shift 单击合并",
         L"大爆炸：拖动框批注把这块内容移到新位置，拖动四角缩放",
+        L"箭头：按住左键从起点拖到目标位置绘制指示箭头",
+        L"画笔：按住左键自由手绘批注轨迹",
+        L"马赛克：按住左键拖出敏感区域进行打码脱敏",
     };
     std::wstring msg = hints[static_cast<int>(tool)];
     if (tool_ == Tool::SmartRegion) {
@@ -69,7 +73,24 @@ void CanvasView::clearSmartBlockCache() {
     smartBlocks_.clear();
     smartBlocksReady_ = false;
     hoverBlockIndex_ = -1;
+    smartSelectedIndices_.clear();
     invalidateImageCache();
+}
+
+void CanvasView::setSmartSensitivity(BlockDetector::Sensitivity sensitivity) {
+    if (smartSensitivity_ == sensitivity) {
+        return;
+    }
+    smartSensitivity_ = sensitivity;
+    smartBlocks_.clear();
+    smartBlocksReady_ = false;
+    hoverBlockIndex_ = -1;
+    smartSelectedIndices_.clear();
+    if (tool_ == Tool::SmartRegion) {
+        ensureSmartBlocks();
+        notifyStatus(L"智能选块灵敏度已切换，已识别 " + std::to_wstring(smartBlocks_.size()) + L" 个候选区块");
+        invalidate();
+    }
 }
 
 void CanvasView::invalidateImageCache() {
@@ -90,7 +111,7 @@ void CanvasView::ensureSmartBlocks() {
     if (smartBlocksReady_ || !image_.isLoaded()) {
         return;
     }
-    smartBlocks_ = BlockDetector().detect(image_.bitmap());
+    smartBlocks_ = BlockDetector().detect(image_.bitmap(), smartSensitivity_);
     smartBlocksReady_ = true;
 }
 
@@ -161,6 +182,7 @@ void CanvasView::cancelInteraction() {
         doc_.insert(static_cast<size_t>(index), std::move(before_));
     }
     before_.reset();
+    brushDraft_.clear();
     drag_ = Drag::None;
     dragChanged_ = false;
     if (GetCapture() == hwnd()) {
@@ -294,14 +316,60 @@ void CanvasView::paintScene(Graphics& g, int width, int height) {
         SolidBrush fill(Color(40, 37, 99, 235));
         g.FillRectangle(&fill, view_.toScreen(band));
         g.DrawRectangle(&pen, view_.toScreen(band));
-    } else if (tool_ == Tool::SmartRegion && hoverBlockIndex_ >= 0 &&
-               static_cast<size_t>(hoverBlockIndex_) < smartBlocks_.size()) {
-        const RectF rc = view_.toScreen(smartBlocks_[static_cast<size_t>(hoverBlockIndex_)]);
-        Pen pen(Color(255, 16, 185, 129), 2.0f * dpiScale);
+    } else if (drag_ == Drag::CreateArrow) {
+        Pen pen(Color(240, 239, 68, 68), 3.0f * dpiScale);
+        pen.SetStartCap(LineCapRound);
+        AdjustableArrowCap cap(6.0f, 5.0f, TRUE);
+        pen.SetCustomEndCap(&cap);
+        g.DrawLine(&pen, view_.toScreen(dragImage_), view_.toScreen(lastImage_));
+    } else if (drag_ == Drag::CreateBrush && brushDraft_.size() >= 2) {
+        std::vector<PointF> pts;
+        pts.reserve(brushDraft_.size());
+        for (const PointI& pt : brushDraft_) {
+            pts.push_back(view_.toScreen(pt));
+        }
+        Pen pen(Color(235, 168, 85, 247), 3.0f * dpiScale);
+        pen.SetLineJoin(LineJoinRound);
+        pen.SetStartCap(LineCapRound);
+        pen.SetEndCap(LineCapRound);
+        g.DrawLines(&pen, pts.data(), static_cast<INT>(pts.size()));
+    } else if (drag_ == Drag::CreateMosaic) {
+        const RectI band = RectI::fromPoints(dragImage_, lastImage_);
+        Pen pen(Color(235, 71, 85, 105), 1.5f * dpiScale);
         pen.SetDashStyle(DashStyleDash);
-        SolidBrush fill(Color(45, 16, 185, 129));
-        g.FillRectangle(&fill, rc);
-        g.DrawRectangle(&pen, rc);
+        SolidBrush fill(Color(55, 71, 85, 105));
+        g.FillRectangle(&fill, view_.toScreen(band));
+        g.DrawRectangle(&pen, view_.toScreen(band));
+    } else if (tool_ == Tool::SmartRegion) {
+        if (!smartSelectedIndices_.empty()) {
+            std::vector<RectI> selectedRects;
+            selectedRects.reserve(smartSelectedIndices_.size());
+            Pen selPen(Color(255, 16, 185, 129), 2.0f * dpiScale);
+            SolidBrush selFill(Color(65, 16, 185, 129));
+            for (int idx : smartSelectedIndices_) {
+                if (idx >= 0 && static_cast<size_t>(idx) < smartBlocks_.size()) {
+                    const RectI& r = smartBlocks_[static_cast<size_t>(idx)];
+                    selectedRects.push_back(r);
+                    const RectF rc = view_.toScreen(r);
+                    g.FillRectangle(&selFill, rc);
+                    g.DrawRectangle(&selPen, rc);
+                }
+            }
+            if (selectedRects.size() >= 2) {
+                const RectF mergedRc = view_.toScreen(BlockDetector::mergeRects(selectedRects));
+                Pen unionPen(Color(255, 245, 158, 11), 2.0f * dpiScale);
+                unionPen.SetDashStyle(DashStyleDash);
+                g.DrawRectangle(&unionPen, mergedRc);
+            }
+        }
+        if (hoverBlockIndex_ >= 0 && static_cast<size_t>(hoverBlockIndex_) < smartBlocks_.size()) {
+            const RectF rc = view_.toScreen(smartBlocks_[static_cast<size_t>(hoverBlockIndex_)]);
+            Pen pen(Color(255, 16, 185, 129), 2.0f * dpiScale);
+            pen.SetDashStyle(DashStyleDash);
+            SolidBrush fill(Color(45, 16, 185, 129));
+            g.FillRectangle(&fill, rc);
+            g.DrawRectangle(&pen, rc);
+        }
     }
 }
 
@@ -320,9 +388,37 @@ void CanvasView::createPointAt(PointI p) {
     addNewAnnotation(std::make_unique<PointAnnotation>(doc_.allocateId(), p));
 }
 
-void CanvasView::createSmartRegionAt(PointI imgPt) {
+void CanvasView::createSmartRegionAt(PointI imgPt, bool shiftDown) {
     ensureSmartBlocks();
     const RectI* hitBlock = BlockDetector::hitSmallest(smartBlocks_, imgPt);
+    const int hitIdx = hitBlock != nullptr ? static_cast<int>(hitBlock - smartBlocks_.data()) : -1;
+
+    if (shiftDown) {
+        if (hitIdx < 0) {
+            notifyStatus(L"光标下未检测到界面区块");
+            return;
+        }
+        auto it = std::find(smartSelectedIndices_.begin(), smartSelectedIndices_.end(), hitIdx);
+        if (it != smartSelectedIndices_.end()) {
+            smartSelectedIndices_.erase(it);
+        } else {
+            smartSelectedIndices_.push_back(hitIdx);
+        }
+        notifyStatus(L"已多选 " + std::to_wstring(smartSelectedIndices_.size()) +
+                     L" 个区块（按 Enter 或松开 Shift 单击合并生成框批注，Esc 取消）");
+        invalidate();
+        return;
+    }
+
+    if (!smartSelectedIndices_.empty()) {
+        if (hitIdx >= 0 &&
+            std::find(smartSelectedIndices_.begin(), smartSelectedIndices_.end(), hitIdx) == smartSelectedIndices_.end()) {
+            smartSelectedIndices_.push_back(hitIdx);
+        }
+        commitSmartSelection();
+        return;
+    }
+
     if (hitBlock != nullptr) {
         const RectI clamped = hitBlock->clamped(doc_.canvas());
         if (clamped.width() >= RegionAnnotation::kMinSize && clamped.height() >= RegionAnnotation::kMinSize) {
@@ -333,6 +429,27 @@ void CanvasView::createSmartRegionAt(PointI imgPt) {
     notifyStatus(L"光标下未检测到界面区块，可改用“框批注”手动框选");
 }
 
+bool CanvasView::commitSmartSelection() {
+    if (smartSelectedIndices_.empty()) {
+        return false;
+    }
+    std::vector<RectI> rects;
+    rects.reserve(smartSelectedIndices_.size());
+    for (int idx : smartSelectedIndices_) {
+        if (idx >= 0 && static_cast<size_t>(idx) < smartBlocks_.size()) {
+            rects.push_back(smartBlocks_[static_cast<size_t>(idx)]);
+        }
+    }
+    smartSelectedIndices_.clear();
+    const RectI merged = BlockDetector::mergeRects(rects).clamped(doc_.canvas());
+    if (merged.width() < RegionAnnotation::kMinSize || merged.height() < RegionAnnotation::kMinSize) {
+        invalidate();
+        return false;
+    }
+    addNewAnnotation(std::make_unique<RegionAnnotation>(doc_.allocateId(), merged));
+    return true;
+}
+
 void CanvasView::createRegion(const RectI& rect) {
     const RectI r = rect.clamped(doc_.canvas());
     if (r.width() < RegionAnnotation::kMinSize || r.height() < RegionAnnotation::kMinSize) {
@@ -341,6 +458,40 @@ void CanvasView::createRegion(const RectI& rect) {
         return;
     }
     addNewAnnotation(std::make_unique<RegionAnnotation>(doc_.allocateId(), r));
+}
+
+void CanvasView::createArrow(PointI start, PointI end) {
+    const SizeI canvas = doc_.canvas();
+    const PointI s = start.clamped(canvas);
+    const PointI e = end.clamped(canvas);
+    const long long dx = static_cast<long long>(e.x) - s.x;
+    const long long dy = static_cast<long long>(e.y) - s.y;
+    if (dx * dx + dy * dy < static_cast<long long>(ArrowAnnotation::kMinLength) * ArrowAnnotation::kMinLength) {
+        notifyStatus(L"箭头长度过短，已忽略");
+        invalidate();
+        return;
+    }
+    addNewAnnotation(std::make_unique<ArrowAnnotation>(doc_.allocateId(), s, e));
+}
+
+void CanvasView::createBrush(std::vector<PointI> points) {
+    if (points.size() < 2) {
+        notifyStatus(L"画笔轨迹过短，已忽略");
+        invalidate();
+        return;
+    }
+    addNewAnnotation(std::make_unique<BrushAnnotation>(doc_.allocateId(), std::move(points)));
+}
+
+void CanvasView::createMosaic(const RectI& rect) {
+    const RectI r = rect.clamped(doc_.canvas());
+    if (r.width() < MosaicAnnotation::kMinSize || r.height() < MosaicAnnotation::kMinSize) {
+        notifyStatus(L"马赛克区域过小（边长至少 4 像素），已忽略");
+        invalidate();
+        return;
+    }
+    addNewAnnotation(
+        std::make_unique<MosaicAnnotation>(doc_.allocateId(), r, MosaicAnnotation::kDefaultBlockSize));
 }
 
 void CanvasView::startSelectOrExplodeDrag(PointI imgPt) {
@@ -367,8 +518,8 @@ void CanvasView::startSelectOrExplodeDrag(PointI imgPt) {
     if (hit->kind() == AnnotationKind::Region) {
         beginEdit(hit, Drag::MoveRegion);
         SetCapture(hwnd());
-    } else if (hit->kind() == AnnotationKind::Point && tool_ == Tool::Select) {
-        beginEdit(hit, Drag::MovePoint);
+    } else if (tool_ == Tool::Select && hit->hasGeometry()) {
+        beginEdit(hit, Drag::MoveAnnotation);
         SetCapture(hwnd());
     } else {
         drag_ = Drag::None;
@@ -403,7 +554,7 @@ void CanvasView::commitEdit(const wchar_t* description) {
     before_.reset();
 }
 
-void CanvasView::onButtonDown(int x, int y, bool middle) {
+void CanvasView::onButtonDown(int x, int y, bool middle, bool shiftDown) {
     SetFocus(hwnd());
     if (!doc_.hasCanvas()) {
         return;
@@ -428,7 +579,25 @@ void CanvasView::onButtonDown(int x, int y, bool middle) {
             SetCapture(hwnd());
             return;
         case Tool::SmartRegion:
-            createSmartRegionAt(dragImage_);
+            createSmartRegionAt(dragImage_, shiftDown);
+            return;
+        case Tool::Arrow:
+            drag_ = Drag::CreateArrow;
+            lastImage_ = dragImage_ = dragImage_.clamped(doc_.canvas());
+            SetCapture(hwnd());
+            return;
+        case Tool::Brush:
+            drag_ = Drag::CreateBrush;
+            dragImage_ = dragImage_.clamped(doc_.canvas());
+            lastImage_ = dragImage_;
+            brushDraft_.clear();
+            brushDraft_.push_back(dragImage_);
+            SetCapture(hwnd());
+            return;
+        case Tool::Mosaic:
+            drag_ = Drag::CreateMosaic;
+            lastImage_ = dragImage_ = dragImage_.clamped(doc_.canvas());
+            SetCapture(hwnd());
             return;
         case Tool::Select:
         case Tool::Explode:
@@ -456,9 +625,26 @@ void CanvasView::onMouseMove(int x, int y) {
     const int dy = p.y - lastImage_.y;
     const SizeI canvas = doc_.canvas();
 
-    if (drag_ == Drag::CreateRegion) {
+    if (drag_ == Drag::CreateRegion || drag_ == Drag::CreateMosaic) {
         lastImage_ = p.clamped(SizeI(canvas.width + 1, canvas.height + 1));
         invalidate();
+        return;
+    }
+    if (drag_ == Drag::CreateArrow) {
+        lastImage_ = p.clamped(canvas);
+        invalidate();
+        return;
+    }
+    if (drag_ == Drag::CreateBrush) {
+        const PointI clampedPt = p.clamped(canvas);
+        const PointI prev = brushDraft_.empty() ? clampedPt : brushDraft_.back();
+        const int distSq = (clampedPt.x - prev.x) * (clampedPt.x - prev.x) +
+                           (clampedPt.y - prev.y) * (clampedPt.y - prev.y);
+        if (brushDraft_.empty() || (distSq >= 9 && brushDraft_.size() < BrushAnnotation::kMaxPoints)) {
+            brushDraft_.push_back(clampedPt);
+            invalidate();
+        }
+        lastImage_ = clampedPt;
         return;
     }
 
@@ -496,8 +682,20 @@ void CanvasView::onButtonUp(int, int) {
         case Drag::CreateRegion:
             createRegion(RectI::fromPoints(dragImage_, lastImage_));
             return;
-        case Drag::MovePoint:
-            commitEdit(L"移动点批注");
+        case Drag::CreateArrow:
+            createArrow(dragImage_, lastImage_);
+            return;
+        case Drag::CreateBrush: {
+            std::vector<PointI> pts = std::move(brushDraft_);
+            brushDraft_.clear();
+            createBrush(std::move(pts));
+            return;
+        }
+        case Drag::CreateMosaic:
+            createMosaic(RectI::fromPoints(dragImage_, lastImage_));
+            return;
+        case Drag::MoveAnnotation:
+            commitEdit(L"移动批注");
             break;
         case Drag::MoveRegion:
             commitEdit(tool_ == Tool::Explode ? L"大爆炸移动" : L"移动框批注");
@@ -535,8 +733,17 @@ void CanvasView::onKeyDown(WPARAM key) {
         case VK_ESCAPE:
             if (drag_ != Drag::None) {
                 cancelInteraction();
+            } else if (!smartSelectedIndices_.empty()) {
+                smartSelectedIndices_.clear();
+                notifyStatus(L"已取消智能选块多选");
+                invalidate();
             } else {
                 changeSelection(-1);
+            }
+            break;
+        case VK_RETURN:
+            if (tool_ == Tool::SmartRegion && !smartSelectedIndices_.empty()) {
+                commitSmartSelection();
             }
             break;
         case VK_SPACE: spaceDown_ = true; break;
@@ -552,7 +759,8 @@ bool CanvasView::onSetCursor() {
     LPCWSTR cursor = IDC_ARROW;
     if (spaceDown_ || drag_ == Drag::Pan) {
         cursor = IDC_SIZEALL;
-    } else if (tool_ == Tool::Point || tool_ == Tool::Region) {
+    } else if (tool_ == Tool::Point || tool_ == Tool::Region || tool_ == Tool::Arrow ||
+               tool_ == Tool::Brush || tool_ == Tool::Mosaic) {
         cursor = IDC_CROSS;
     } else if (tool_ == Tool::SmartRegion) {
         cursor = hoverBlockIndex_ >= 0 ? IDC_HAND : IDC_CROSS;
@@ -585,7 +793,7 @@ void CanvasView::reportPosition(int x, int y) {
     const PointI p = view_.toImage(x, y);
     std::wstring s = L"坐标 (" + std::to_wstring(p.x) + L", " + std::to_wstring(p.y) + L")  缩放 " +
                      std::to_wstring(static_cast<int>(std::lround(view_.scale * 100))) + L"%";
-    if (drag_ == Drag::CreateRegion) {
+    if (drag_ == Drag::CreateRegion || drag_ == Drag::CreateMosaic) {
         const RectI r = RectI::fromPoints(dragImage_, lastImage_);
         s += L"  选区 " + std::to_wstring(r.width()) + L"×" + std::to_wstring(r.height());
     }
@@ -596,8 +804,12 @@ LRESULT CanvasView::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_PAINT: paint(); return 0;
         case WM_ERASEBKGND: return 1;
-        case WM_LBUTTONDOWN: onButtonDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false); return 0;
-        case WM_MBUTTONDOWN: onButtonDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), true); return 0;
+        case WM_LBUTTONDOWN:
+            onButtonDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false, (wParam & MK_SHIFT) != 0);
+            return 0;
+        case WM_MBUTTONDOWN:
+            onButtonDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), true, false);
+            return 0;
         case WM_MOUSEMOVE: onMouseMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)); return 0;
         case WM_LBUTTONUP:
         case WM_MBUTTONUP: onButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)); return 0;

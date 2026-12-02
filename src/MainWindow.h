@@ -27,6 +27,7 @@ public:
         ID_FILE_COPY_JSON,
         ID_FILE_EXPORT_PREVIEW,
         ID_FILE_EXIT,
+        ID_FILE_CAPTURE_SCREEN,
 
         ID_FILE_RECENT_BASE = 1050,
         ID_FILE_RECENT_CLEAR = 1060,
@@ -43,6 +44,13 @@ public:
         ID_TOOL_REGION,
         ID_TOOL_SMART,
         ID_TOOL_EXPLODE,
+        ID_TOOL_ARROW,
+        ID_TOOL_BRUSH,
+        ID_TOOL_MOSAIC,
+
+        ID_SMART_SENS_LOW = 1221,
+        ID_SMART_SENS_MEDIUM,
+        ID_SMART_SENS_HIGH,
 
         ID_VIEW_ZOOM_IN = 1301,
         ID_VIEW_ZOOM_OUT,
@@ -64,6 +72,7 @@ public:
 
     bool createMain(HINSTANCE instance, int cmdShow);
     void enableSessionPersistence(const std::wstring& appDataDir);
+    void enableGlobalHotKey();
     bool promptRecoveryIfAvailable();
     HACCEL acceleratorTable() const { return accel_; }
     HWND commentEditHwnd() const { return commentEdit_; }
@@ -97,6 +106,7 @@ private:
     static constexpr int kMargin = 10;
     static constexpr UINT_PTR kAutoSaveTimerId = 1;
     static constexpr UINT kAutoSaveIntervalMs = 30000;
+    static constexpr int kCaptureHotKeyId = 1;
 
     int dp(int px) const;
     void recreateFonts();
@@ -114,6 +124,7 @@ private:
     void syncUiFromDocument();
     void syncSelectionPanel();
     void syncToolButtons();
+    void syncSmartSensitivityMenu();
     void updateToolButton(HWND btn, const wchar_t* name, Tool target, Tool current);
     void selectListById(int id);
     void updateTitleAndStatus();
@@ -127,6 +138,7 @@ private:
     void showError(const std::wstring& title, const std::wstring& message);
 
     void cmdOpenImage();
+    void cmdCaptureScreen();
     void cmdPasteImage();
     void cmdOpenProject();
     bool cmdSaveProject(bool saveAs);
@@ -176,6 +188,9 @@ private:
     HWND btnToolRegion_ = nullptr;
     HWND btnToolSmart_ = nullptr;
     HWND btnToolExplode_ = nullptr;
+    HWND btnToolArrow_ = nullptr;
+    HWND btnToolBrush_ = nullptr;
+    HWND btnToolMosaic_ = nullptr;
 
     HWND btnFit_ = nullptr;
     HWND btnZoomIn_ = nullptr;

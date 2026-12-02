@@ -52,6 +52,7 @@ public:
 
     size_t count() const { return items_.size(); }
     bool empty() const { return items_.empty(); }
+    bool hasMosaic() const;
     Annotation* at(size_t index) const { return items_.at(index).get(); }
     Annotation* findById(int id) const;
     int indexOf(int id) const;

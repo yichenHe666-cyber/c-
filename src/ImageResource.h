@@ -21,9 +21,13 @@ public:
     void loadFromDibBytes(const void* data, size_t size);
     // 从系统剪贴板读取图片（依次尝试 PNG、CF_DIBV5、CF_DIB、CF_HDROP、CF_BITMAP）。
     void loadFromClipboard(HWND owner);
+    // 直接从内存 Bitmap 加载（用于区域截图等内存图像）。
+    void loadFromBitmap(std::unique_ptr<Gdiplus::Bitmap> source);
     // 生成一张模拟网页界面的示例图，没有图片时也能演示全部功能。
     void createSample(SizeI size);
     void savePng(const std::wstring& path) const;
+    // 若文档包含马赛克打码区域，则将马赛克烧录进导出的原图副本（不含批注框/徽章）。
+    void saveRedactedPng(const std::wstring& path, const AnnotationDocument& doc) const;
     // 将原图与全部批注（含大爆炸效果）合成为一张 1:1 预览图并保存为 PNG。
     void saveAnnotatedPreviewPng(const std::wstring& path, const AnnotationDocument& doc) const;
 

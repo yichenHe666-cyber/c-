@@ -4,8 +4,11 @@
 #include <shellapi.h>
 
 #include <exception>
+#include <sstream>
 #include <string>
+#include <vector>
 
+#include "CliRunner.h"
 #include "TextUtil.h"
 #include "Win32Helper.h"
 
@@ -43,16 +46,57 @@ public:
 
     int count() const { return argc_; }
     const wchar_t* at(int index) const { return (argv_ != nullptr && index >= 0 && index < argc_) ? argv_[index] : nullptr; }
+    std::vector<std::wstring> toVector() const {
+        std::vector<std::wstring> out;
+        for (int i = 0; i < argc_; ++i) {
+            if (argv_[i] != nullptr) {
+                out.emplace_back(argv_[i]);
+            }
+        }
+        return out;
+    }
 
 private:
     int argc_ = 0;
     LPWSTR* argv_ = nullptr;
 };
 
+static void writeCliStream(DWORD stdHandleId, const std::string& text) {
+    if (text.empty()) {
+        return;
+    }
+    HANDLE h = GetStdHandle(stdHandleId);
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        h = GetStdHandle(stdHandleId);
+    }
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    DWORD written = 0;
+    WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+}
+
 class Application {
 public:
     int run(HINSTANCE instance, int cmdShow) {
         DpiHelper::enablePerMonitorDpiAwareness();
+
+        CommandLineArgs args;
+        const std::vector<std::wstring> argList = args.toVector();
+        if (CliRunner::isCliInvocation(argList)) {
+            GdiplusSession gdiplus;
+            if (!gdiplus.ok()) {
+                writeCliStream(STD_ERROR_HANDLE, "初始化 GDI+ 图形引擎失败。\n");
+                return 1;
+            }
+            std::ostringstream out;
+            std::ostringstream err;
+            const int code = CliRunner::run(argList, out, err);
+            writeCliStream(STD_OUTPUT_HANDLE, out.str());
+            writeCliStream(STD_ERROR_HANDLE, err.str());
+            return code;
+        }
 
         INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES};
         InitCommonControlsEx(&icc);
@@ -69,9 +113,9 @@ public:
         }
 
         mainWindow_.enableSessionPersistence(FileUtil::joinPath(FileUtil::localAppDataDir(), L"EditHereLite"));
-        CommandLineArgs args;
-        if (args.count() >= 2) {
-            openStartupFile(args.at(1));
+        mainWindow_.enableGlobalHotKey();
+        if (argList.size() >= 2) {
+            openStartupFile(argList[1].c_str());
         } else {
             mainWindow_.promptRecoveryIfAvailable();
         }
@@ -112,7 +156,7 @@ private:
         }
         const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        if (!ctrlDown && !altDown && msg.wParam >= '1' && msg.wParam <= '5') {
+        if (!ctrlDown && !altDown && msg.wParam >= '1' && msg.wParam <= '8') {
             mainWindow_.setTool(static_cast<Tool>(msg.wParam - '1'));
             return true;
         }

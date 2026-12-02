@@ -6,6 +6,9 @@
 //   PointAnnotation   点批注：指向图中某个像素
 //   RegionAnnotation  框批注：框选区域，可通过“大爆炸”移动 / 缩放到目标位置
 //   GlobalAnnotation  全局意见：针对整张画面，没有几何信息
+//   ArrowAnnotation   箭头批注：从起点指向终点的明确指示
+//   BrushAnnotation   画笔批注：自由手绘折线路径
+//   MosaicAnnotation  马赛克批注：对敏感区域打码（导出时烧录进图片）
 #pragma once
 
 #include <memory>
@@ -18,7 +21,7 @@
 
 struct ValidationIssue;
 
-enum class AnnotationKind { Point, Region, Global };
+enum class AnnotationKind { Point, Region, Global, Arrow, Brush, Mosaic };
 
 // 图像坐标 <-> 屏幕坐标的变换（缩放 + 平移）。
 struct ViewTransform {
@@ -198,4 +201,84 @@ public:
     JsonValue toFeedback() const override;
     JsonValue toProject() const override;
     std::unique_ptr<Annotation> clone() const override { return std::make_unique<GlobalAnnotation>(*this); }
+};
+
+class ArrowAnnotation : public Annotation {
+public:
+    static constexpr int kMinLength = 6;
+
+    ArrowAnnotation(int id, PointI start, PointI end, std::wstring comment = L"");
+
+    PointI start() const { return start_; }
+    PointI end() const { return end_; }
+    void setEndpoints(PointI start, PointI end, SizeI canvas);
+
+    AnnotationKind kind() const override { return AnnotationKind::Arrow; }
+    std::wstring kindLabel() const override { return L"箭头"; }
+    std::wstring detailText() const override;
+    RectI bounds() const override;
+    bool hitTest(PointI p, int tolerance) const override;
+    void translate(int dx, int dy, SizeI canvas) override;
+    void paint(const PaintContext& ctx) const override;
+    void validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const override;
+    JsonValue toFeedback() const override;
+    JsonValue toProject() const override;
+    std::unique_ptr<Annotation> clone() const override { return std::make_unique<ArrowAnnotation>(*this); }
+
+private:
+    PointI start_;
+    PointI end_;
+};
+
+class BrushAnnotation : public Annotation {
+public:
+    static constexpr size_t kMaxPoints = 2000;
+
+    BrushAnnotation(int id, std::vector<PointI> points, std::wstring comment = L"");
+
+    const std::vector<PointI>& points() const { return points_; }
+
+    AnnotationKind kind() const override { return AnnotationKind::Brush; }
+    std::wstring kindLabel() const override { return L"画笔"; }
+    std::wstring detailText() const override;
+    RectI bounds() const override;
+    bool hitTest(PointI p, int tolerance) const override;
+    void translate(int dx, int dy, SizeI canvas) override;
+    void paint(const PaintContext& ctx) const override;
+    void validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const override;
+    JsonValue toFeedback() const override;
+    JsonValue toProject() const override;
+    std::unique_ptr<Annotation> clone() const override { return std::make_unique<BrushAnnotation>(*this); }
+
+private:
+    std::vector<PointI> points_;
+};
+
+class MosaicAnnotation : public Annotation {
+public:
+    static constexpr int kMinSize = 4;
+    static constexpr int kDefaultBlockSize = 12;
+
+    MosaicAnnotation(int id, RectI rect, int blockSize = kDefaultBlockSize, std::wstring comment = L"");
+
+    const RectI& rect() const { return rect_; }
+    int blockSize() const { return blockSize_; }
+
+    void paintMosaicBlocks(Gdiplus::Graphics& g, const ViewTransform& view, Gdiplus::Bitmap* image) const;
+
+    AnnotationKind kind() const override { return AnnotationKind::Mosaic; }
+    std::wstring kindLabel() const override { return L"马赛克"; }
+    std::wstring detailText() const override;
+    RectI bounds() const override { return rect_; }
+    bool hitTest(PointI p, int tolerance) const override;
+    void translate(int dx, int dy, SizeI canvas) override;
+    void paint(const PaintContext& ctx) const override;
+    void validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const override;
+    JsonValue toFeedback() const override;
+    JsonValue toProject() const override;
+    std::unique_ptr<Annotation> clone() const override { return std::make_unique<MosaicAnnotation>(*this); }
+
+private:
+    RectI rect_;
+    int blockSize_;
 };

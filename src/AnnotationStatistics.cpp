@@ -17,10 +17,16 @@ AnnotationStatistics::AnnotationStatistics(const AnnotationDocument& doc) {
             ++points_;
         } else if (a->kind() == AnnotationKind::Global) {
             ++globals_;
-        } else {
+        } else if (a->kind() == AnnotationKind::Region) {
             ++regions_;
             const auto* r = static_cast<const RegionAnnotation*>(a);
             sources.push_back(r->source());
+        } else if (a->kind() == AnnotationKind::Arrow) {
+            ++arrows_;
+        } else if (a->kind() == AnnotationKind::Brush) {
+            ++brushes_;
+        } else if (a->kind() == AnnotationKind::Mosaic) {
+            ++mosaics_;
         }
 
         if (a->isMoved()) {
@@ -103,8 +109,11 @@ std::wstring AnnotationStatistics::format() const {
     std::wostringstream oss;
     oss << std::fixed;
     oss << L"点批注 " << points_ << L" 条，框批注 " << regions_ << L" 条（已移动 " << moved_
-        << L"），全局意见 " << globals_ << L" 条\r\n"
-        << L"未填写意见 " << emptyComments_ << L" 条，平均意见长度 " << std::setprecision(1) << avgCommentLength_
+        << L"），全局意见 " << globals_ << L" 条";
+    if (arrows_ > 0 || brushes_ > 0 || mosaics_ > 0) {
+        oss << L"\r\n箭头 " << arrows_ << L" 条，画笔 " << brushes_ << L" 条，马赛克 " << mosaics_ << L" 处";
+    }
+    oss << L"\r\n未填写意见 " << emptyComments_ << L" 条，平均意见长度 " << std::setprecision(1) << avgCommentLength_
         << L" 字\r\n"
         << L"框选覆盖率 " << std::setprecision(1) << (coverage_ * 100.0) << L"%，最大位移 "
         << std::setprecision(0) << maxDisplacement_ << L" 像素";

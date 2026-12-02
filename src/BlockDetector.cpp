@@ -55,7 +55,19 @@ std::unique_ptr<Bitmap> BlockDetector::scaleDown(Bitmap* bitmap, int origW, int 
     return scaled;
 }
 
-bool BlockDetector::buildFeatureMaps(Bitmap* work, int w, int h,
+BlockDetector::DetectParams BlockDetector::paramsFor(Sensitivity sensitivity) {
+    switch (sensitivity) {
+        case Sensitivity::Low:
+            return DetectParams{24, 42, 6, 2, 28, 22, 320, 0.72, 26, 20, 220, 24, 20};
+        case Sensitivity::High:
+            return DetectParams{12, 18, 3, 1, 14, 12, 80, 0.55, 12, 10, 60, 12, 10};
+        case Sensitivity::Medium:
+        default:
+            return DetectParams{16, 28, 4, 1, 20, 16, 180, 0.65, 18, 14, 120, 16, 14};
+    }
+}
+
+bool BlockDetector::buildFeatureMaps(Bitmap* work, int w, int h, int quantStep, int edgeThreshold,
                                      std::vector<int>& quantized, std::vector<int>& edges) {
     BitmapLock lock(work, w, h);
     if (!lock.ok()) {
@@ -66,14 +78,15 @@ bool BlockDetector::buildFeatureMaps(Bitmap* work, int w, int h,
     quantized.assign(pixelCount, 0);
     edges.assign(pixelCount, 0);
 
-    // 1. 量化 RGB（每通道按 16 级量化）用于纯色/渐变卡片或按钮连通域提取。
+    // 1. 量化 RGB 用于纯色/渐变卡片或按钮连通域提取。
+    const int buckets = (255 / quantStep) + 1;
     for (int y = 0; y < h; ++y) {
         const uint8_t* p = lock.row(y);
         for (int x = 0; x < w; ++x) {
-            const int b = p[x * 4 + 0] / 16;
-            const int g = p[x * 4 + 1] / 16;
-            const int r = p[x * 4 + 2] / 16;
-            quantized[static_cast<size_t>(y) * w + x] = (r * 256) + (g * 16) + b;
+            const int b = p[x * 4 + 0] / quantStep;
+            const int g = p[x * 4 + 1] / quantStep;
+            const int r = p[x * 4 + 2] / quantStep;
+            quantized[static_cast<size_t>(y) * w + x] = (r * buckets * buckets) + (g * buckets) + b;
         }
     }
 
@@ -85,7 +98,7 @@ bool BlockDetector::buildFeatureMaps(Bitmap* work, int w, int h,
             const uint8_t* a = cur + x * 4;
             const uint8_t* right = cur + (x + 1) * 4;
             const uint8_t* down = below + x * 4;
-            if (maxChannelDiff(a, right) > 28 || maxChannelDiff(a, down) > 28) {
+            if (maxChannelDiff(a, right) > edgeThreshold || maxChannelDiff(a, down) > edgeThreshold) {
                 edges[static_cast<size_t>(y) * w + x] = 1;
             }
         }
@@ -186,8 +199,8 @@ RectI BlockDetector::mapToOriginal(const RectI& r, int sampleW, int sampleH, int
     return RectI(x1, y1, x2, y2);
 }
 
-bool BlockDetector::isValidCandidate(const RectI& mapped, int origW, int origH) {
-    if (mapped.width() < 16 || mapped.height() < 14) {
+bool BlockDetector::isValidCandidate(const RectI& mapped, int origW, int origH, int minOutW, int minOutH) {
+    if (mapped.width() < minOutW || mapped.height() < minOutH) {
         return false;
     }
     // 过滤掉几乎覆盖整张图片的背景区域
@@ -221,7 +234,7 @@ std::vector<RectI> BlockDetector::deduplicateAndSort(std::vector<RectI>& candida
     return result;
 }
 
-std::vector<RectI> BlockDetector::detect(Bitmap* bitmap) const {
+std::vector<RectI> BlockDetector::detect(Bitmap* bitmap, Sensitivity sensitivity) const {
     if (bitmap == nullptr) {
         return {};
     }
@@ -231,6 +244,7 @@ std::vector<RectI> BlockDetector::detect(Bitmap* bitmap) const {
         return {};
     }
 
+    const DetectParams params = paramsFor(sensitivity);
     int w = 0;
     int h = 0;
     std::unique_ptr<Bitmap> scaledHolder = scaleDown(bitmap, origW, origH, w, h);
@@ -238,25 +252,25 @@ std::vector<RectI> BlockDetector::detect(Bitmap* bitmap) const {
 
     std::vector<int> quantized;
     std::vector<int> edges;
-    if (!buildFeatureMaps(work, w, h, quantized, edges)) {
+    if (!buildFeatureMaps(work, w, h, params.quantStep, params.edgeThreshold, quantized, edges)) {
         return {};
     }
 
-    // 3. 对边缘图做 9x3 膨胀，使同一行文字或相邻控件聚合成块。
-    const std::vector<int> dilated = dilateMask(edges, w, h, 4, 1);
+    // 3. 对边缘图做水平/垂直膨胀，使同一行文字或相邻控件聚合成块。
+    const std::vector<int> dilated = dilateMask(edges, w, h, params.dilateX, params.dilateY);
 
     std::vector<RectI> candidates;
     const std::vector<ComponentBox> colorBoxes = findComponents(quantized, w, h, false);
     for (size_t i = 0; i < colorBoxes.size(); ++i) {
         const RectI& r = colorBoxes[i].box;
         const int count = colorBoxes[i].pixelCount;
-        if (r.width() < 20 || r.height() < 16 || count < 180) {
+        if (r.width() < params.minColorW || r.height() < params.minColorH || count < params.minColorPixels) {
             continue;
         }
         const double fill = static_cast<double>(count) / std::max(1LL, r.area());
-        if (fill > 0.65) {
+        if (fill > params.minFill) {
             const RectI mapped = mapToOriginal(r, w, h, origW, origH);
-            if (isValidCandidate(mapped, origW, origH)) {
+            if (isValidCandidate(mapped, origW, origH, params.minOutW, params.minOutH)) {
                 candidates.push_back(mapped);
             }
         }
@@ -266,11 +280,11 @@ std::vector<RectI> BlockDetector::detect(Bitmap* bitmap) const {
     for (size_t i = 0; i < edgeBoxes.size(); ++i) {
         const RectI& r = edgeBoxes[i].box;
         const int count = edgeBoxes[i].pixelCount;
-        if (r.width() < 18 || r.height() < 14 || count < 120) {
+        if (r.width() < params.minEdgeW || r.height() < params.minEdgeH || count < params.minEdgePixels) {
             continue;
         }
         const RectI mapped = mapToOriginal(r, w, h, origW, origH);
-        if (isValidCandidate(mapped, origW, origH)) {
+        if (isValidCandidate(mapped, origW, origH, params.minOutW, params.minOutH)) {
             candidates.push_back(mapped);
         }
     }
@@ -288,4 +302,24 @@ const RectI* BlockDetector::hitSmallest(const std::vector<RectI>& blocks, PointI
         }
     }
     return best;
+}
+
+RectI BlockDetector::mergeRects(const std::vector<RectI>& rects) {
+    bool found = false;
+    RectI out;
+    for (const RectI& r : rects) {
+        if (r.isEmpty()) {
+            continue;
+        }
+        if (!found) {
+            out = r;
+            found = true;
+        } else {
+            out.x1 = std::min(out.x1, r.x1);
+            out.y1 = std::min(out.y1, r.y1);
+            out.x2 = std::max(out.x2, r.x2);
+            out.y2 = std::max(out.y2, r.y2);
+        }
+    }
+    return found ? out : RectI();
 }

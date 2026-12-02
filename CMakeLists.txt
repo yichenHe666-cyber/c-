@@ -11,6 +11,7 @@ set(CORE_SOURCES
     src/AnnotationStatistics.cpp
     src/AppState.cpp
     src/BlockDetector.cpp
+    src/CliRunner.cpp
     src/Commands.cpp
     src/FeedbackValidator.cpp
     src/ImageResource.cpp
@@ -22,6 +23,7 @@ set(CORE_SOURCES
 set(UI_SOURCES
     src/CanvasView.cpp
     src/MainWindow.cpp
+    src/ScreenCapture.cpp
     src/Win32Helper.cpp
     src/Window.cpp
 )

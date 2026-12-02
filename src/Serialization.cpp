@@ -192,7 +192,8 @@ FeedbackExporter::ExportedBundle FeedbackExporter::exportBundle(const Annotation
     bundle.jsonPath = jsonPath;
 
     const std::wstring jsonDir = FileUtil::directoryOf(jsonPath);
-    const bool canReuseOriginal = doc.source() == CanvasSource::File && !doc.imagePath().empty() &&
+    const bool hasMosaic = doc.hasMosaic();
+    const bool canReuseOriginal = !hasMosaic && doc.source() == CanvasSource::File && !doc.imagePath().empty() &&
                                   FileUtil::exists(doc.imagePath()) &&
                                   FileUtil::isSameDirectory(FileUtil::directoryOf(doc.imagePath()), jsonDir);
     if (canReuseOriginal) {
@@ -202,7 +203,14 @@ FeedbackExporter::ExportedBundle FeedbackExporter::exportBundle(const Annotation
     } else {
         bundle.imageFileName = companionImageNameForJson(jsonPath);
         bundle.imagePath = FileUtil::siblingPath(jsonPath, bundle.imageFileName);
-        image.savePng(bundle.imagePath);
+        if (hasMosaic && !doc.imagePath().empty() &&
+            TextUtil::toLower(std::filesystem::path(bundle.imagePath).lexically_normal().wstring()) ==
+                TextUtil::toLower(std::filesystem::path(doc.imagePath()).lexically_normal().wstring())) {
+            const std::wstring stem = FileUtil::baseName(bundle.imageFileName);
+            bundle.imageFileName = stem + L"_redacted.png";
+            bundle.imagePath = FileUtil::siblingPath(jsonPath, bundle.imageFileName);
+        }
+        image.saveRedactedPng(bundle.imagePath, doc);
         bundle.wroteCompanionImage = true;
     }
 

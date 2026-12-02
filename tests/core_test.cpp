@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@
 #include "../src/AnnotationStatistics.h"
 #include "../src/AppState.h"
 #include "../src/BlockDetector.h"
+#include "../src/CliRunner.h"
 #include "../src/Commands.h"
 #include "../src/FeedbackValidator.h"
 #include "../src/ImageResource.h"
@@ -693,6 +695,201 @@ static void testP1ExperienceAndPerformance() {
     Gdiplus::GdiplusShutdown(token);
 }
 
+static void testP2Features() {
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    CHECK(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
+
+    const std::filesystem::path tmpRoot = std::filesystem::path(L"build") / L"test_p2_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpRoot, ec);
+    std::filesystem::create_directories(tmpRoot, ec);
+
+    {
+        // 1. 构造带高对比棋盘格区域的源图，测试马赛克打码与脱敏导出
+        const std::filesystem::path srcPng = tmpRoot / L"shot.png";
+        {
+            Gdiplus::Bitmap bmp(120, 80, PixelFormat32bppARGB);
+            Gdiplus::Graphics g(&bmp);
+            g.Clear(Gdiplus::Color(255, 20, 40, 60));
+            for (int y = 10; y < 34; ++y) {
+                for (int x = 10; x < 34; ++x) {
+                    const bool white = ((x + y) % 2) == 0;
+                    bmp.SetPixel(x, y,
+                                 white ? Gdiplus::Color(255, 240, 240, 240) : Gdiplus::Color(255, 16, 16, 16));
+                }
+            }
+            // 同时绘制低对比度小控件用于高灵敏度识别测试
+            Gdiplus::SolidBrush subtle(Gdiplus::Color(255, 42, 62, 82));
+            g.FillRectangle(&subtle, 60, 20, 24, 16);
+
+            CLSID pngClsid{};
+            UINT cnt = 0;
+            UINT bytes = 0;
+            Gdiplus::GetImageEncodersSize(&cnt, &bytes);
+            std::vector<BYTE> buf(bytes);
+            auto* codecs = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+            Gdiplus::GetImageEncoders(cnt, bytes, codecs);
+            for (UINT i = 0; i < cnt; ++i) {
+                if (wcscmp(codecs[i].MimeType, L"image/png") == 0) {
+                    pngClsid = codecs[i].Clsid;
+                    break;
+                }
+            }
+            CHECK(bmp.Save(srcPng.c_str(), &pngClsid, nullptr) == Gdiplus::Ok);
+        }
+
+        ImageResource img;
+        img.loadFromFile(srcPng.wstring());
+
+        AnnotationDocument doc;
+        doc.reset(img.size(), srcPng.wstring(), CanvasSource::File);
+
+        auto arrow = std::make_unique<ArrowAnnotation>(doc.allocateId(), PointI{10, 10}, PointI{60, 40});
+        CHECK(arrow->hitTest(PointI{35, 25}, 2));
+        CHECK(!arrow->hitTest(PointI{100, 70}, 2));
+        arrow->translate(500, 500, doc.canvas());
+        CHECK(arrow->end().x == 119 && arrow->end().y == 79);
+        CHECK(arrow->start().x == 69 && arrow->start().y == 49);
+        arrow->setEndpoints(PointI{10, 10}, PointI{50, 30}, doc.canvas());
+
+        auto brush = std::make_unique<BrushAnnotation>(
+            doc.allocateId(), std::vector<PointI>{PointI{15, 50}, PointI{35, 55}, PointI{55, 65}});
+        CHECK(brush->hitTest(PointI{25, 52}, 2));
+        CHECK(!brush->hitTest(PointI{100, 10}, 2));
+        brush->translate(-10, -5, doc.canvas());
+        CHECK(brush->points()[0] == PointI(5, 45));
+
+        auto mosaic = std::make_unique<MosaicAnnotation>(doc.allocateId(), RectI{10, 10, 34, 34}, 12);
+        CHECK(mosaic->hitTest(PointI{20, 20}, 0));
+
+        doc.insert(0, std::move(arrow));
+        doc.insert(1, std::move(brush));
+        doc.insert(2, std::move(mosaic));
+        CHECK(doc.hasMosaic());
+
+        // 马赛克无需意见即可通过；箭头与画笔缺少意见应报 Error
+        FeedbackValidator validator;
+        CHECK(FeedbackValidator::hasErrors(validator.validate(doc)));
+        doc.at(0)->setComment(L"箭头指向此处修改");
+        doc.at(1)->setComment(L"圈出需要对齐的文字");
+        CHECK(!FeedbackValidator::hasErrors(validator.validate(doc)));
+
+        // 统计计数校验（且不会把箭头/画笔/马赛克误强转为 Region）
+        AnnotationStatistics stats(doc);
+        CHECK(stats.arrowCount() == 1 && stats.brushCount() == 1 && stats.mosaicCount() == 1);
+        CHECK(stats.regionCount() == 0 && stats.pointCount() == 0 && stats.globalCount() == 0);
+
+        // 项目保存与往返还原
+        const std::filesystem::path projPath = tmpRoot / L"p2.ehproj";
+        ProjectSerializer ser;
+        ser.saveToFile(doc, img, projPath.wstring());
+        auto loaded = ser.load(FileUtil::readAll(projPath.wstring()), projPath.wstring());
+        AnnotationDocument doc2;
+        ser.apply(loaded, doc2);
+        CHECK(doc2.count() == 3);
+        CHECK(doc2.at(0)->kind() == AnnotationKind::Arrow);
+        CHECK(static_cast<ArrowAnnotation*>(doc2.at(0))->end() == PointI(50, 30));
+        CHECK(doc2.at(1)->kind() == AnnotationKind::Brush);
+        CHECK(static_cast<BrushAnnotation*>(doc2.at(1))->points().size() == 3);
+        CHECK(doc2.at(2)->kind() == AnnotationKind::Mosaic);
+        CHECK(static_cast<MosaicAnnotation*>(doc2.at(2))->rect() == RectI(10, 10, 34, 34));
+
+        // 含马赛克导出包：同目录导出不能覆盖原图 shot.png，应写出 shot_redacted.png 并实际打码
+        const auto sameDirBundle =
+            FeedbackExporter().exportBundle(doc2, img, (tmpRoot / L"shot.feedback.json").wstring());
+        CHECK(sameDirBundle.wroteCompanionImage);
+        CHECK(sameDirBundle.imageFileName == L"shot_redacted.png");
+        CHECK(JsonValue::parse(sameDirBundle.json).get("image").asString() == "shot_redacted.png");
+
+        ImageResource origCheck;
+        origCheck.loadFromFile(srcPng.wstring());
+        Gdiplus::Color origPx;
+        CHECK(origCheck.bitmap()->GetPixel(10, 10, &origPx) == Gdiplus::Ok);
+        CHECK(origPx.GetR() == 240);  // 原图未被改写
+
+        ImageResource redactedCheck;
+        redactedCheck.loadFromFile(sameDirBundle.imagePath);
+        Gdiplus::Color redPx0, redPx1, outsidePx;
+        CHECK(redactedCheck.bitmap()->GetPixel(10, 10, &redPx0) == Gdiplus::Ok);
+        CHECK(redactedCheck.bitmap()->GetPixel(11, 10, &redPx1) == Gdiplus::Ok);
+        CHECK(redactedCheck.bitmap()->GetPixel(5, 5, &outsidePx) == Gdiplus::Ok);
+        // 棋盘格(240, 16)经均值马赛克后应接近中间灰度且相邻像素一致
+        CHECK(redPx0.GetR() == redPx1.GetR());
+        CHECK(redPx0.GetR() > 80 && redPx0.GetR() < 180);
+        CHECK(outsidePx.GetR() == 20 && outsidePx.GetG() == 40 && outsidePx.GetB() == 60);
+
+        // 2. 智能选块灵敏度与矩形合并
+        ImageResource sampleImg;
+        sampleImg.createSample(SizeI{640, 420});
+        const auto lowBlocks = BlockDetector().detect(sampleImg.bitmap(), BlockDetector::Sensitivity::Low);
+        const auto medBlocks = BlockDetector().detect(sampleImg.bitmap(), BlockDetector::Sensitivity::Medium);
+        const auto highBlocks = BlockDetector().detect(sampleImg.bitmap(), BlockDetector::Sensitivity::High);
+        CHECK(!lowBlocks.empty() && !medBlocks.empty() && !highBlocks.empty());
+        CHECK(BlockDetector::mergeRects({RectI{10, 20, 40, 50}, RectI{30, 10, 80, 60}}) == RectI(10, 10, 80, 60));
+        CHECK(BlockDetector::mergeRects({}).isEmpty());
+
+        // 3. CliRunner 脚本化接口
+        CHECK(CliRunner::isCliInvocation({L"EditHereLite.exe", L"--version"}));
+        CHECK(!CliRunner::isCliInvocation({L"EditHereLite.exe", L"demo.ehproj"}));
+
+        std::ostringstream out, err;
+        CHECK(CliRunner::run({L"EditHereLite.exe", L"--help"}, out, err) == 0);
+        CHECK(out.str().find("--export") != std::string::npos);
+
+        out.str("");
+        err.str("");
+        CHECK(CliRunner::run({L"EditHereLite.exe", L"--version"}, out, err) == 0);
+        CHECK(out.str().find("feedback-minimal-4") != std::string::npos);
+
+        out.str("");
+        err.str("");
+        CHECK(CliRunner::run({L"EditHereLite.exe", L"--validate", projPath.wstring()}, out, err) == 0);
+        CHECK(JsonValue::parse(out.str()).get("valid").asBool());
+
+        out.str("");
+        err.str("");
+        CHECK(CliRunner::run({L"EditHereLite.exe", L"--stats", projPath.wstring()}, out, err) == 0);
+        const JsonValue cliStats = JsonValue::parse(out.str());
+        CHECK(cliStats.get("arrows").asInt() == 1);
+        CHECK(cliStats.get("brushes").asInt() == 1);
+        CHECK(cliStats.get("mosaics").asInt() == 1);
+
+        out.str("");
+        err.str("");
+        CHECK(CliRunner::run({L"EditHereLite.exe", L"--export", projPath.wstring()}, out, err) == 0);
+        CHECK(JsonValue::parse(out.str()).get("schemaVersion").asString() == "feedback-minimal-4");
+
+        const std::filesystem::path cliJsonOut = tmpRoot / L"cli_out" / L"result.feedback.json";
+        const std::filesystem::path cliPreviewOut = tmpRoot / L"cli_out" / L"preview.png";
+        std::filesystem::create_directories(cliJsonOut.parent_path(), ec);
+        out.str("");
+        err.str("");
+        CHECK(CliRunner::run({L"EditHereLite.exe", L"--export", projPath.wstring(), L"--out", cliJsonOut.wstring(),
+                              L"--preview", cliPreviewOut.wstring()},
+                             out, err) == 0);
+        CHECK(std::filesystem::exists(cliJsonOut));
+        CHECK(std::filesystem::exists(tmpRoot / L"cli_out" / L"result.png"));
+        CHECK(std::filesystem::exists(cliPreviewOut));
+
+        // 含空意见箭头时 --validate 应返回退出码 2
+        doc2.at(0)->setComment(L"");
+        const std::filesystem::path badProj = tmpRoot / L"bad.ehproj";
+        ser.saveToFile(doc2, img, badProj.wstring());
+        out.str("");
+        err.str("");
+        CHECK(CliRunner::run({L"EditHereLite.exe", L"--validate", badProj.wstring()}, out, err) == 2);
+        CHECK(!JsonValue::parse(out.str()).get("valid").asBool());
+
+        out.str("");
+        err.str("");
+        CHECK(CliRunner::run({L"EditHereLite.exe", L"--unknown"}, out, err) == 1);
+    }
+
+    std::filesystem::remove_all(tmpRoot, ec);
+    Gdiplus::GdiplusShutdown(token);
+}
+
 int main() {
     testJson();
     testDocumentAndCommands();
@@ -703,6 +900,7 @@ int main() {
     testOopRefactors();
     testP0PersistenceAndExport();
     testP1ExperienceAndPerformance();
+    testP2Features();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

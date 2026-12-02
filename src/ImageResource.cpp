@@ -97,6 +97,14 @@ void ImageResource::loadFromFile(const std::wstring& path) {
     ++revision_;
 }
 
+void ImageResource::loadFromBitmap(std::unique_ptr<Bitmap> source) {
+    if (!source || source->GetLastStatus() != Ok) {
+        throw std::runtime_error("无效的内存位图");
+    }
+    bitmap_ = cloneBitmap(source.get(), "图片尺寸超出支持范围（边长 1~32767 像素）", "内存不足，无法载入该图片");
+    ++revision_;
+}
+
 void ImageResource::loadFromEncodedBytes(const void* data, size_t size) {
     if (data == nullptr || size == 0) {
         throw std::runtime_error("图片字节数据为空");
@@ -442,6 +450,33 @@ void ImageResource::savePng(const std::wstring& path) const {
         throw std::runtime_error("没有可保存的图片");
     }
     saveBitmapAsPng(bitmap_.get(), path, "保存图片失败：");
+}
+
+void ImageResource::saveRedactedPng(const std::wstring& path, const AnnotationDocument& doc) const {
+    if (!bitmap_) {
+        throw std::runtime_error("没有可保存的图片");
+    }
+    if (!doc.hasMosaic()) {
+        savePng(path);
+        return;
+    }
+    const int w = static_cast<int>(bitmap_->GetWidth());
+    const int h = static_cast<int>(bitmap_->GetHeight());
+    auto redacted = std::make_unique<Bitmap>(w, h, PixelFormat32bppPARGB);
+    if (redacted->GetLastStatus() != Ok) {
+        throw std::runtime_error("内存不足，无法生成脱敏图片");
+    }
+    {
+        Graphics g(redacted.get());
+        g.DrawImage(bitmap_.get(), 0, 0, w, h);
+        const ViewTransform identity{1.0, 0.0, 0.0};
+        for (size_t i = 0; i < doc.count(); ++i) {
+            if (doc.at(i)->kind() == AnnotationKind::Mosaic) {
+                static_cast<const MosaicAnnotation*>(doc.at(i))->paintMosaicBlocks(g, identity, bitmap_.get());
+            }
+        }
+    }
+    saveBitmapAsPng(redacted.get(), path, "保存脱敏图片失败：");
 }
 
 void ImageResource::saveAnnotatedPreviewPng(const std::wstring& path, const AnnotationDocument& doc) const {

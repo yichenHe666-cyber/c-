@@ -10,6 +10,37 @@
 
 using namespace Gdiplus;
 
+namespace {
+
+double distanceToSegmentSq(PointI p, PointI a, PointI b) {
+    const double vx = static_cast<double>(b.x - a.x);
+    const double vy = static_cast<double>(b.y - a.y);
+    const double wx = static_cast<double>(p.x - a.x);
+    const double wy = static_cast<double>(p.y - a.y);
+    const double lenSq = vx * vx + vy * vy;
+    if (lenSq <= 0.0) {
+        return wx * wx + wy * wy;
+    }
+    const double t = std::clamp((wx * vx + wy * vy) / lenSq, 0.0, 1.0);
+    const double dx = wx - t * vx;
+    const double dy = wy - t * vy;
+    return dx * dx + dy * dy;
+}
+
+PointI clampRigidTranslation(const RectI& bounds, int dx, int dy, SizeI canvas) {
+    const int maxX = std::max(0, canvas.width - 1);
+    const int maxY = std::max(0, canvas.height - 1);
+    const int minDx = -bounds.x1;
+    const int maxDx = maxX - bounds.x2;
+    const int minDy = -bounds.y1;
+    const int maxDy = maxY - bounds.y2;
+    const int cx = (minDx <= maxDx) ? clampInt(dx, minDx, maxDx) : 0;
+    const int cy = (minDy <= maxDy) ? clampInt(dy, minDy, maxDy) : 0;
+    return PointI(cx, cy);
+}
+
+}  // namespace
+
 PointI ViewTransform::toImage(int sx, int sy) const {
     return PointI(static_cast<int>(std::floor((sx - offsetX) / scale)),
                   static_cast<int>(std::floor((sy - offsetY) / scale)));
@@ -123,6 +154,34 @@ std::unique_ptr<Annotation> Annotation::fromProject(const JsonValue& json, SizeI
     }
     if (type == "global") {
         return std::make_unique<GlobalAnnotation>(id, comment);
+    }
+    if (type == "arrow") {
+        const JsonValue& s = json.get("start");
+        const JsonValue& e = json.get("end");
+        const PointI start = PointI(s.get("x").asInt(), s.get("y").asInt()).clamped(canvas);
+        const PointI end = PointI(e.get("x").asInt(), e.get("y").asInt()).clamped(canvas);
+        return std::make_unique<ArrowAnnotation>(id, start, end, comment);
+    }
+    if (type == "brush") {
+        const JsonValue& ptsJson = json.get("points");
+        if (!ptsJson.isArray() || ptsJson.size() < 2) {
+            throw JsonError("brush annotation requires at least 2 points");
+        }
+        std::vector<PointI> pts;
+        pts.reserve(std::min(ptsJson.size(), BrushAnnotation::kMaxPoints));
+        for (size_t i = 0; i < ptsJson.size() && i < BrushAnnotation::kMaxPoints; ++i) {
+            const JsonValue& item = ptsJson.at(i);
+            pts.push_back(PointI(item.at(0).asInt(), item.at(1).asInt()).clamped(canvas));
+        }
+        return std::make_unique<BrushAnnotation>(id, std::move(pts), comment);
+    }
+    if (type == "mosaic") {
+        const RectI rect = rectFromJson(json.get("rect")).clamped(canvas);
+        if (rect.width() < MosaicAnnotation::kMinSize || rect.height() < MosaicAnnotation::kMinSize) {
+            throw JsonError("mosaic annotation too small");
+        }
+        const int blockSize = static_cast<int>(json.numberOr("blockSize", MosaicAnnotation::kDefaultBlockSize));
+        return std::make_unique<MosaicAnnotation>(id, rect, blockSize, comment);
     }
     throw JsonError("unknown annotation type: " + type);
 }
@@ -403,4 +462,369 @@ JsonValue GlobalAnnotation::toFeedback() const {
 
 JsonValue GlobalAnnotation::toProject() const {
     return projectBase("global");
+}
+
+// ================================================================== ArrowAnnotation
+
+ArrowAnnotation::ArrowAnnotation(int id, PointI start, PointI end, std::wstring comment)
+    : Annotation(id, std::move(comment)), start_(start), end_(end) {}
+
+void ArrowAnnotation::setEndpoints(PointI start, PointI end, SizeI canvas) {
+    start_ = start.clamped(canvas);
+    end_ = end.clamped(canvas);
+}
+
+std::wstring ArrowAnnotation::detailText() const {
+    return L"#" + std::to_wstring(number()) + L"  " + kindLabel() + L"\r\n从 (" + std::to_wstring(start_.x) +
+           L", " + std::to_wstring(start_.y) + L") 指向 (" + std::to_wstring(end_.x) + L", " +
+           std::to_wstring(end_.y) + L")";
+}
+
+RectI ArrowAnnotation::bounds() const {
+    return RectI::fromPoints(start_, end_);
+}
+
+bool ArrowAnnotation::hitTest(PointI p, int tolerance) const {
+    const double r = static_cast<double>(tolerance + 6);
+    return distanceToSegmentSq(p, start_, end_) <= r * r;
+}
+
+void ArrowAnnotation::translate(int dx, int dy, SizeI canvas) {
+    const PointI delta = clampRigidTranslation(bounds(), dx, dy, canvas);
+    start_ = PointI(start_.x + delta.x, start_.y + delta.y).clamped(canvas);
+    end_ = PointI(end_.x + delta.x, end_.y + delta.y).clamped(canvas);
+}
+
+void ArrowAnnotation::paint(const PaintContext& ctx) const {
+    const PointF sPt = ctx.view.toScreen(start_);
+    const PointF ePt = ctx.view.toScreen(end_);
+    const REAL sc = ctx.dpiScale;
+    const Color color(240, 239, 68, 68);
+
+    if (ctx.selected) {
+        Pen halo(Color(190, 255, 196, 0), 7.0f * sc);
+        halo.SetStartCap(LineCapRound);
+        halo.SetEndCap(LineCapRound);
+        ctx.g.DrawLine(&halo, sPt, ePt);
+    }
+
+    Pen pen(color, (ctx.selected ? 4.0f : 3.0f) * sc);
+    pen.SetStartCap(LineCapRound);
+    AdjustableArrowCap cap(6.0f, 5.0f, TRUE);
+    pen.SetCustomEndCap(&cap);
+    ctx.g.DrawLine(&pen, sPt, ePt);
+
+    if (ctx.selected) {
+        SolidBrush knobFill(Color(255, 255, 255, 255));
+        Pen knobPen(color, 1.5f * sc);
+        const REAL kr = 4.0f * sc;
+        ctx.g.FillEllipse(&knobFill, sPt.X - kr, sPt.Y - kr, kr * 2.0f, kr * 2.0f);
+        ctx.g.DrawEllipse(&knobPen, sPt.X - kr, sPt.Y - kr, kr * 2.0f, kr * 2.0f);
+        ctx.g.FillEllipse(&knobFill, ePt.X - kr, ePt.Y - kr, kr * 2.0f, kr * 2.0f);
+        ctx.g.DrawEllipse(&knobPen, ePt.X - kr, ePt.Y - kr, kr * 2.0f, kr * 2.0f);
+    }
+    paintBadge(ctx.g, sPt, color, sc);
+}
+
+void ArrowAnnotation::validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const {
+    Annotation::validateSelf(canvas, out);
+    const long long dx = static_cast<long long>(end_.x) - start_.x;
+    const long long dy = static_cast<long long>(end_.y) - start_.y;
+    if (dx * dx + dy * dy < static_cast<long long>(kMinLength) * kMinLength) {
+        out.push_back({Severity::Error, id(), L"箭头长度过短"});
+    }
+    if (start_.x < 0 || start_.y < 0 || start_.x >= canvas.width || start_.y >= canvas.height ||
+        end_.x < 0 || end_.y < 0 || end_.x >= canvas.width || end_.y >= canvas.height) {
+        out.push_back({Severity::Error, id(), L"箭头端点位于图片之外"});
+    }
+}
+
+JsonValue ArrowAnnotation::toFeedback() const {
+    JsonValue o = feedbackBase("arrow");
+    JsonValue s = JsonValue::object();
+    s.set("x", start_.x);
+    s.set("y", start_.y);
+    JsonValue e = JsonValue::object();
+    e.set("x", end_.x);
+    e.set("y", end_.y);
+    o.set("start", s);
+    o.set("end", e);
+    o.set("annotations", annotationTexts(comment()));
+    return o;
+}
+
+JsonValue ArrowAnnotation::toProject() const {
+    JsonValue o = projectBase("arrow");
+    JsonValue s = JsonValue::object();
+    s.set("x", start_.x);
+    s.set("y", start_.y);
+    JsonValue e = JsonValue::object();
+    e.set("x", end_.x);
+    e.set("y", end_.y);
+    o.set("start", s);
+    o.set("end", e);
+    return o;
+}
+
+// ================================================================== BrushAnnotation
+
+BrushAnnotation::BrushAnnotation(int id, std::vector<PointI> points, std::wstring comment)
+    : Annotation(id, std::move(comment)), points_(std::move(points)) {
+    if (points_.size() > kMaxPoints) {
+        points_.resize(kMaxPoints);
+    }
+}
+
+std::wstring BrushAnnotation::detailText() const {
+    const RectI b = bounds();
+    return L"#" + std::to_wstring(number()) + L"  " + kindLabel() + L"\r\n轨迹 " +
+           std::to_wstring(points_.size()) + L" 点  范围 (" + std::to_wstring(b.x1) + L"," +
+           std::to_wstring(b.y1) + L") " + std::to_wstring(b.width()) + L"×" + std::to_wstring(b.height());
+}
+
+RectI BrushAnnotation::bounds() const {
+    if (points_.empty()) {
+        return RectI();
+    }
+    int minX = points_[0].x;
+    int maxX = minX;
+    int minY = points_[0].y;
+    int maxY = minY;
+    for (size_t i = 1; i < points_.size(); ++i) {
+        minX = std::min(minX, points_[i].x);
+        maxX = std::max(maxX, points_[i].x);
+        minY = std::min(minY, points_[i].y);
+        maxY = std::max(maxY, points_[i].y);
+    }
+    return RectI(minX, minY, maxX, maxY);
+}
+
+bool BrushAnnotation::hitTest(PointI p, int tolerance) const {
+    if (points_.empty()) {
+        return false;
+    }
+    const int margin = tolerance + 6;
+    if (!bounds().inflated(margin).contains(p)) {
+        return false;
+    }
+    const double rSq = static_cast<double>(margin) * margin;
+    if (points_.size() == 1) {
+        return distanceToSegmentSq(p, points_[0], points_[0]) <= rSq;
+    }
+    for (size_t i = 0; i + 1 < points_.size(); ++i) {
+        if (distanceToSegmentSq(p, points_[i], points_[i + 1]) <= rSq) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void BrushAnnotation::translate(int dx, int dy, SizeI canvas) {
+    if (points_.empty()) {
+        return;
+    }
+    const PointI delta = clampRigidTranslation(bounds(), dx, dy, canvas);
+    for (PointI& pt : points_) {
+        pt = PointI(pt.x + delta.x, pt.y + delta.y).clamped(canvas);
+    }
+}
+
+void BrushAnnotation::paint(const PaintContext& ctx) const {
+    if (points_.empty()) {
+        return;
+    }
+    const REAL sc = ctx.dpiScale;
+    const Color color(235, 168, 85, 247);
+    std::vector<PointF> screenPts;
+    screenPts.reserve(points_.size());
+    for (const PointI& pt : points_) {
+        screenPts.push_back(ctx.view.toScreen(pt));
+    }
+
+    if (ctx.selected) {
+        Pen boxPen(Color(200, 255, 196, 0), 1.5f * sc);
+        boxPen.SetDashStyle(DashStyleDash);
+        ctx.g.DrawRectangle(&boxPen, ctx.view.toScreen(bounds()));
+    }
+
+    if (screenPts.size() >= 2) {
+        if (ctx.selected) {
+            Pen halo(Color(180, 255, 196, 0), 7.0f * sc);
+            halo.SetLineJoin(LineJoinRound);
+            halo.SetStartCap(LineCapRound);
+            halo.SetEndCap(LineCapRound);
+            ctx.g.DrawLines(&halo, screenPts.data(), static_cast<INT>(screenPts.size()));
+        }
+        Pen pen(color, (ctx.selected ? 4.0f : 3.0f) * sc);
+        pen.SetLineJoin(LineJoinRound);
+        pen.SetStartCap(LineCapRound);
+        pen.SetEndCap(LineCapRound);
+        ctx.g.DrawLines(&pen, screenPts.data(), static_cast<INT>(screenPts.size()));
+    }
+    paintBadge(ctx.g, screenPts.front(), color, sc);
+}
+
+void BrushAnnotation::validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const {
+    Annotation::validateSelf(canvas, out);
+    if (points_.size() < 2) {
+        out.push_back({Severity::Error, id(), L"画笔轨迹点数不足"});
+        return;
+    }
+    for (const PointI& pt : points_) {
+        if (pt.x < 0 || pt.y < 0 || pt.x >= canvas.width || pt.y >= canvas.height) {
+            out.push_back({Severity::Error, id(), L"画笔轨迹超出图片范围"});
+            break;
+        }
+    }
+}
+
+JsonValue BrushAnnotation::toFeedback() const {
+    JsonValue o = feedbackBase("brush");
+    o.set("bounds", rectToJson(bounds()));
+    JsonValue arr = JsonValue::array();
+    for (const PointI& pt : points_) {
+        JsonValue pair = JsonValue::array();
+        pair.push(pt.x);
+        pair.push(pt.y);
+        arr.push(pair);
+    }
+    o.set("points", arr);
+    o.set("annotations", annotationTexts(comment()));
+    return o;
+}
+
+JsonValue BrushAnnotation::toProject() const {
+    JsonValue o = projectBase("brush");
+    JsonValue arr = JsonValue::array();
+    for (const PointI& pt : points_) {
+        JsonValue pair = JsonValue::array();
+        pair.push(pt.x);
+        pair.push(pt.y);
+        arr.push(pair);
+    }
+    o.set("points", arr);
+    return o;
+}
+
+// ================================================================== MosaicAnnotation
+
+MosaicAnnotation::MosaicAnnotation(int id, RectI rect, int blockSize, std::wstring comment)
+    : Annotation(id, std::move(comment)), rect_(rect), blockSize_(clampInt(blockSize, 4, 64)) {}
+
+std::wstring MosaicAnnotation::detailText() const {
+    return L"#" + std::to_wstring(number()) + L"  " + kindLabel() + L"\r\n区域 (" + std::to_wstring(rect_.x1) +
+           L"," + std::to_wstring(rect_.y1) + L") " + std::to_wstring(rect_.width()) + L"×" +
+           std::to_wstring(rect_.height()) + L"  块大小 " + std::to_wstring(blockSize_) + L"px";
+}
+
+bool MosaicAnnotation::hitTest(PointI p, int tolerance) const {
+    return rect_.inflated(tolerance).contains(p);
+}
+
+void MosaicAnnotation::translate(int dx, int dy, SizeI canvas) {
+    rect_ = rect_.translated(dx, dy).keptInside(canvas);
+}
+
+void MosaicAnnotation::paintMosaicBlocks(Graphics& g, const ViewTransform& view, Bitmap* image) const {
+    if (image == nullptr || rect_.isEmpty()) {
+        return;
+    }
+    const int imgW = static_cast<int>(image->GetWidth());
+    const int imgH = static_cast<int>(image->GetHeight());
+    const RectI clipped = rect_.intersected(RectI(0, 0, imgW, imgH));
+    if (clipped.isEmpty()) {
+        return;
+    }
+
+    BitmapData bd{};
+    const Rect lockRc(clipped.x1, clipped.y1, clipped.width(), clipped.height());
+    if (image->LockBits(&lockRc, ImageLockModeRead, PixelFormat32bppARGB, &bd) != Ok) {
+        return;
+    }
+
+    const SmoothingMode prevSmooth = g.GetSmoothingMode();
+    g.SetSmoothingMode(SmoothingModeNone);
+    const auto* scan0 = static_cast<const BYTE*>(bd.Scan0);
+
+    for (int by = clipped.y1; by < clipped.y2; by += blockSize_) {
+        const int by2 = std::min(by + blockSize_, clipped.y2);
+        for (int bx = clipped.x1; bx < clipped.x2; bx += blockSize_) {
+            const int bx2 = std::min(bx + blockSize_, clipped.x2);
+            long long sumB = 0;
+            long long sumG = 0;
+            long long sumR = 0;
+            long long sumA = 0;
+            int count = 0;
+
+            for (int y = by; y < by2; ++y) {
+                const BYTE* row = scan0 + static_cast<std::ptrdiff_t>(y - clipped.y1) * bd.Stride;
+                for (int x = bx; x < bx2; ++x) {
+                    const int off = (x - clipped.x1) * 4;
+                    sumB += row[off + 0];
+                    sumG += row[off + 1];
+                    sumR += row[off + 2];
+                    sumA += row[off + 3];
+                    ++count;
+                }
+            }
+            if (count > 0) {
+                const Color cellColor(static_cast<BYTE>(sumA / count), static_cast<BYTE>(sumR / count),
+                                      static_cast<BYTE>(sumG / count), static_cast<BYTE>(sumB / count));
+                SolidBrush brush(cellColor);
+                g.FillRectangle(&brush, view.toScreen(RectI(bx, by, bx2, by2)));
+            }
+        }
+    }
+
+    g.SetSmoothingMode(prevSmooth);
+    image->UnlockBits(&bd);
+}
+
+void MosaicAnnotation::paint(const PaintContext& ctx) const {
+    paintMosaicBlocks(ctx.g, ctx.view, ctx.image);
+
+    const RectF dst = ctx.view.toScreen(rect_);
+    const REAL sc = ctx.dpiScale;
+    const Color accent = ctx.selected ? Color(255, 245, 158, 11) : Color(220, 71, 85, 105);
+    Pen border(accent, (ctx.selected ? 2.5f : 1.5f) * sc);
+    border.SetDashStyle(DashStyleDash);
+    ctx.g.DrawRectangle(&border, dst);
+
+    if (ctx.selected) {
+        SolidBrush handleFill(Color(255, 255, 255, 255));
+        Pen handlePen(accent, 1.5f * sc);
+        const REAL hs = 4.0f * sc;
+        const REAL hSize = 8.0f * sc;
+        const PointF corners[4] = {PointF(dst.X, dst.Y), PointF(dst.X + dst.Width, dst.Y),
+                                   PointF(dst.X + dst.Width, dst.Y + dst.Height), PointF(dst.X, dst.Y + dst.Height)};
+        for (int i = 0; i < 4; ++i) {
+            ctx.g.FillRectangle(&handleFill, corners[i].X - hs, corners[i].Y - hs, hSize, hSize);
+            ctx.g.DrawRectangle(&handlePen, corners[i].X - hs, corners[i].Y - hs, hSize, hSize);
+        }
+    }
+    paintBadge(ctx.g, PointF(dst.X, dst.Y), Color(235, 71, 85, 105), sc);
+}
+
+void MosaicAnnotation::validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const {
+    if (rect_.width() < kMinSize || rect_.height() < kMinSize) {
+        out.push_back({Severity::Error, id(), L"马赛克区域过小（边长至少 4 像素）"});
+    }
+    if (rect_.x1 < 0 || rect_.y1 < 0 || rect_.x2 > canvas.width || rect_.y2 > canvas.height) {
+        out.push_back({Severity::Error, id(), L"马赛克区域超出图片范围"});
+    }
+}
+
+JsonValue MosaicAnnotation::toFeedback() const {
+    JsonValue o = feedbackBase("mosaic");
+    o.set("rect", rectToJson(rect_));
+    o.set("blockSize", blockSize_);
+    o.set("annotations", annotationTexts(comment()));
+    return o;
+}
+
+JsonValue MosaicAnnotation::toProject() const {
+    JsonValue o = projectBase("mosaic");
+    o.set("rect", rectToJson(rect_));
+    o.set("blockSize", blockSize_);
+    return o;
 }
