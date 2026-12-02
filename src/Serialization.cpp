@@ -1,21 +1,34 @@
 #include "Serialization.h"
 
+#include <filesystem>
 #include <set>
+#include <vector>
 
+#include "ImageResource.h"
 #include "TextUtil.h"
 
 // ================================================================== ProjectSerializer
 
-std::string ProjectSerializer::save(const AnnotationDocument& doc) const {
+std::string ProjectSerializer::save(const AnnotationDocument& doc, const std::wstring& projectPath) const {
     if (!doc.hasCanvas()) {
         throw DocumentError("没有可保存的画布");
     }
+    if (doc.isClipboardCanvas()) {
+        throw DocumentError("剪贴板图片尚未保存为文件，无法直接保存项目");
+    }
+    std::wstring storedPath;
+    if (!doc.isSampleCanvas()) {
+        storedPath = projectPath.empty()
+                         ? doc.imagePath()
+                         : FileUtil::relativePath(doc.imagePath(), FileUtil::directoryOf(projectPath));
+    }
+
     JsonValue root = JsonValue::object();
     root.set("format", kFormat);
 
     JsonValue image = JsonValue::object();
     image.set("sample", doc.isSampleCanvas());
-    image.set("path", TextUtil::toUtf8(doc.imagePath()));
+    image.set("path", TextUtil::toUtf8(storedPath));
     image.set("width", doc.canvas().width);
     image.set("height", doc.canvas().height);
     root.set("image", image);
@@ -27,6 +40,23 @@ std::string ProjectSerializer::save(const AnnotationDocument& doc) const {
     }
     root.set("annotations", list);
     return root.dump(2);
+}
+
+void ProjectSerializer::saveToFile(AnnotationDocument& doc, const ImageResource& image,
+                                   const std::wstring& projectPath) const {
+    if (!doc.hasCanvas()) {
+        throw DocumentError("没有可保存的画布");
+    }
+    if (doc.isClipboardCanvas()) {
+        if (!image.isLoaded()) {
+            throw DocumentError("剪贴板图片尚未加载");
+        }
+        const std::wstring pngPath = FileUtil::siblingPath(projectPath, FileUtil::baseName(projectPath) + L".png");
+        image.savePng(pngPath);
+        doc.bindImageFile(pngPath);
+    }
+    const std::string json = save(doc, projectPath);
+    FileUtil::writeAll(projectPath, json);
 }
 
 ProjectSerializer::LoadedProject ProjectSerializer::load(const std::string& json,
@@ -42,15 +72,31 @@ ProjectSerializer::LoadedProject ProjectSerializer::load(const std::string& json
         p.canvas.height > AnnotationDocument::kMaxCanvasSide) {
         throw JsonError("项目中的画布尺寸无效");
     }
-    if (!image.boolOr("sample", false)) {
-        p.imagePath = TextUtil::toWide(image.get("path").asString());
-        if (!FileUtil::exists(p.imagePath)) {
-            // 图片和项目一起被移动过：按同目录同名文件查找。
-            const std::wstring sibling = FileUtil::directoryOf(projectPath) + L"\\" + FileUtil::fileName(p.imagePath);
-            if (!FileUtil::exists(sibling)) {
-                throw DocumentError("找不到项目引用的图片：" + TextUtil::toUtf8(p.imagePath));
+    p.isSample = image.boolOr("sample", false);
+    if (!p.isSample) {
+        const std::wstring rawPath = TextUtil::toWide(image.get("path").asString());
+        if (rawPath.empty()) {
+            throw JsonError("非示例项目缺少图片路径");
+        }
+        const std::wstring projDir = FileUtil::directoryOf(projectPath);
+        const std::filesystem::path rawFs(rawPath);
+        std::vector<std::wstring> candidates;
+        if (rawFs.is_relative()) {
+            candidates.push_back(FileUtil::resolveRelativePath(rawPath, projDir));
+            candidates.push_back(rawPath);
+            candidates.push_back(FileUtil::siblingPath(projectPath, FileUtil::fileName(rawPath)));
+        } else {
+            candidates.push_back(rawPath);
+            candidates.push_back(FileUtil::siblingPath(projectPath, FileUtil::fileName(rawPath)));
+        }
+        for (const std::wstring& candidate : candidates) {
+            if (!candidate.empty() && FileUtil::exists(candidate)) {
+                p.imagePath = std::filesystem::path(candidate).lexically_normal().wstring();
+                break;
             }
-            p.imagePath = sibling;
+        }
+        if (p.imagePath.empty()) {
+            throw DocumentError("找不到项目引用的图片：" + TextUtil::toUtf8(rawPath));
         }
     }
 
@@ -74,7 +120,7 @@ ProjectSerializer::LoadedProject ProjectSerializer::load(const std::string& json
 }
 
 void ProjectSerializer::apply(LoadedProject& project, AnnotationDocument& doc) const {
-    doc.reset(project.canvas, project.imagePath);
+    doc.reset(project.canvas, project.imagePath, project.isSample ? CanvasSource::Sample : CanvasSource::File);
     for (size_t i = 0; i < project.annotations.size(); ++i) {
         doc.insert(doc.count(), std::move(project.annotations[i]));
     }
@@ -84,6 +130,15 @@ void ProjectSerializer::apply(LoadedProject& project, AnnotationDocument& doc) c
 }
 
 // ================================================================== FeedbackExporter
+
+std::wstring FeedbackExporter::companionImageNameForJson(const std::wstring& jsonPath) {
+    std::wstring stem = FileUtil::baseName(jsonPath);
+    constexpr size_t kSuffixLen = 9;  // ".feedback"
+    if (stem.size() > kSuffixLen && TextUtil::toLower(stem.substr(stem.size() - kSuffixLen)) == L".feedback") {
+        stem.resize(stem.size() - kSuffixLen);
+    }
+    return stem + L".png";
+}
 
 JsonValue FeedbackExporter::build(const AnnotationDocument& doc, const std::wstring& imageFileName) const {
     JsonValue root = JsonValue::object();
@@ -111,4 +166,33 @@ JsonValue FeedbackExporter::build(const AnnotationDocument& doc, const std::wstr
     }
     root.set("objects", objects);
     return root;
+}
+
+FeedbackExporter::ExportedBundle FeedbackExporter::exportBundle(const AnnotationDocument& doc,
+                                                                const ImageResource& image,
+                                                                const std::wstring& jsonPath) const {
+    if (!doc.hasCanvas() || !image.isLoaded()) {
+        throw DocumentError("当前没有可导出的画布");
+    }
+    ExportedBundle bundle;
+    bundle.jsonPath = jsonPath;
+
+    const std::wstring jsonDir = FileUtil::directoryOf(jsonPath);
+    const bool canReuseOriginal = doc.source() == CanvasSource::File && !doc.imagePath().empty() &&
+                                  FileUtil::exists(doc.imagePath()) &&
+                                  FileUtil::isSameDirectory(FileUtil::directoryOf(doc.imagePath()), jsonDir);
+    if (canReuseOriginal) {
+        bundle.imagePath = doc.imagePath();
+        bundle.imageFileName = FileUtil::fileName(doc.imagePath());
+        bundle.wroteCompanionImage = false;
+    } else {
+        bundle.imageFileName = companionImageNameForJson(jsonPath);
+        bundle.imagePath = FileUtil::siblingPath(jsonPath, bundle.imageFileName);
+        image.savePng(bundle.imagePath);
+        bundle.wroteCompanionImage = true;
+    }
+
+    bundle.json = build(doc, bundle.imageFileName).dump(2);
+    FileUtil::writeAll(jsonPath, bundle.json);
+    return bundle;
 }

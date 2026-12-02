@@ -1,8 +1,11 @@
 #include "Win32Helper.h"
 
 #include <commdlg.h>
+#include <shlobj.h>
 
 #include <cstring>
+
+namespace {
 
 class ClipboardLock {
 public:
@@ -21,12 +24,7 @@ private:
     bool opened_ = false;
 };
 
-bool Clipboard::copyText(HWND owner, const std::wstring& text) {
-    ClipboardLock lock(owner);
-    if (!lock.isOpen()) {
-        return false;
-    }
-    EmptyClipboard();
+bool setClipboardUnicodeText(const std::wstring& text) {
     const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (mem == nullptr) {
@@ -44,6 +42,68 @@ bool Clipboard::copyText(HWND owner, const std::wstring& text) {
         return false;
     }
     return true;
+}
+
+bool setClipboardDropFiles(const std::vector<std::wstring>& filePaths) {
+    size_t chars = 1;  // 末尾双 NUL 的第二个结束符
+    for (const std::wstring& path : filePaths) {
+        if (!path.empty()) {
+            chars += path.size() + 1;
+        }
+    }
+    if (chars <= 1) {
+        return false;
+    }
+    const size_t totalBytes = sizeof(DROPFILES) + chars * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, totalBytes);
+    if (mem == nullptr) {
+        return false;
+    }
+    auto* df = static_cast<DROPFILES*>(GlobalLock(mem));
+    if (df == nullptr) {
+        GlobalFree(mem);
+        return false;
+    }
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide = TRUE;
+    auto* dst = reinterpret_cast<wchar_t*>(reinterpret_cast<BYTE*>(df) + sizeof(DROPFILES));
+    for (const std::wstring& path : filePaths) {
+        if (path.empty()) {
+            continue;
+        }
+        std::memcpy(dst, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
+        dst += path.size() + 1;
+    }
+    *dst = L'\0';
+    GlobalUnlock(mem);
+    if (SetClipboardData(CF_HDROP, mem) == nullptr) {
+        GlobalFree(mem);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool Clipboard::copyText(HWND owner, const std::wstring& text) {
+    ClipboardLock lock(owner);
+    if (!lock.isOpen()) {
+        return false;
+    }
+    EmptyClipboard();
+    return setClipboardUnicodeText(text);
+}
+
+bool Clipboard::copyFeedbackBundle(HWND owner, const std::wstring& jsonText,
+                                   const std::vector<std::wstring>& filePaths) {
+    ClipboardLock lock(owner);
+    if (!lock.isOpen()) {
+        return false;
+    }
+    EmptyClipboard();
+    const bool textOk = setClipboardUnicodeText(jsonText);
+    const bool filesOk = setClipboardDropFiles(filePaths);
+    return textOk && filesOk;
 }
 
 std::wstring FileDialog::openFile(HWND owner, const wchar_t* title, const wchar_t* filter) {

@@ -81,6 +81,32 @@ std::wstring TextUtil::ellipsize(const std::wstring& s, size_t maxChars) {
 
 // ================================================================== FileUtil
 
+namespace {
+
+std::filesystem::path normalizeAbsolutePath(const std::wstring& raw) {
+    std::error_code ec;
+    std::filesystem::path p(raw);
+    std::filesystem::path absPath = std::filesystem::absolute(p, ec);
+    if (ec) {
+        absPath = p;
+    }
+    std::wstring s = absPath.lexically_normal().wstring();
+    // 统一 Windows 盘符大小写，避免 libstdc++ lexically_relative 因盘符大小写不同返回空路径。
+    if (s.size() >= 2 && s[1] == L':' && s[0] >= L'a' && s[0] <= L'z') {
+        s[0] = static_cast<wchar_t>(std::towupper(s[0]));
+    }
+    // 去掉非根目录末尾的斜杠，保证路径比较和相对路径计算一致。
+    while (s.size() > 1 && (s.back() == L'\\' || s.back() == L'/')) {
+        if (s.size() == 3 && s[1] == L':') {
+            break;
+        }
+        s.pop_back();
+    }
+    return std::filesystem::path(s);
+}
+
+}  // namespace
+
 std::wstring FileUtil::fileName(const std::wstring& path) {
     const size_t pos = path.find_last_of(L"\\/");
     return pos == std::wstring::npos ? path : path.substr(pos + 1);
@@ -104,6 +130,61 @@ std::wstring FileUtil::extensionOf(const std::wstring& path) {
         return {};
     }
     return TextUtil::toLower(name.substr(dot));
+}
+
+std::wstring FileUtil::joinPath(const std::wstring& dir, const std::wstring& name) {
+    if (dir.empty()) {
+        return name;
+    }
+    return (std::filesystem::path(dir) / name).lexically_normal().wstring();
+}
+
+std::wstring FileUtil::siblingPath(const std::wstring& filePath, const std::wstring& siblingName) {
+    return joinPath(directoryOf(filePath), siblingName);
+}
+
+std::wstring FileUtil::relativePath(const std::wstring& targetPath, const std::wstring& baseDir) {
+    if (targetPath.empty() || baseDir.empty()) {
+        return targetPath;
+    }
+    const std::filesystem::path normTarget = normalizeAbsolutePath(targetPath);
+    const std::filesystem::path normBase = normalizeAbsolutePath(baseDir);
+    const std::wstring targetRoot = TextUtil::toLower(normTarget.root_name().wstring());
+    const std::wstring baseRoot = TextUtil::toLower(normBase.root_name().wstring());
+    if (!targetRoot.empty() && !baseRoot.empty() && targetRoot != baseRoot) {
+        return normTarget.wstring();
+    }
+    const std::filesystem::path rel = normTarget.lexically_relative(normBase);
+    if (rel.empty()) {
+        return normTarget.wstring();
+    }
+    return rel.generic_wstring();
+}
+
+std::wstring FileUtil::resolveRelativePath(const std::wstring& storedPath, const std::wstring& baseDir) {
+    const std::filesystem::path p(storedPath);
+    if (p.is_relative() && !baseDir.empty()) {
+        return (std::filesystem::path(baseDir) / p).lexically_normal().wstring();
+    }
+    return p.lexically_normal().wstring();
+}
+
+bool FileUtil::isSameDirectory(const std::wstring& dirA, const std::wstring& dirB) {
+    if (dirA.empty() && dirB.empty()) {
+        return true;
+    }
+    if (dirA.empty() || dirB.empty()) {
+        return false;
+    }
+    const std::filesystem::path normA = normalizeAbsolutePath(dirA);
+    const std::filesystem::path normB = normalizeAbsolutePath(dirB);
+    return TextUtil::toLower(normA.wstring()) == TextUtil::toLower(normB.wstring());
+}
+
+std::wstring FileUtil::tempDirectory() {
+    std::error_code ec;
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path(ec);
+    return ec ? std::wstring() : tmp.wstring();
 }
 
 bool FileUtil::exists(const std::wstring& path) {

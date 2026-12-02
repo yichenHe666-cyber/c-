@@ -1,17 +1,44 @@
 #include "AnnotationDocument.h"
 
 void AnnotationDocument::reset(SizeI canvas, std::wstring imagePath) {
+    const CanvasSource inferredSource = imagePath.empty() ? CanvasSource::Sample : CanvasSource::File;
+    reset(canvas, std::move(imagePath), inferredSource);
+}
+
+void AnnotationDocument::reset(SizeI canvas, std::wstring imagePath, CanvasSource source) {
     if (canvas.isEmpty() || canvas.width > kMaxCanvasSide || canvas.height > kMaxCanvasSide) {
         throw DocumentError("画布尺寸无效：边长必须在 1 到 32767 像素之间");
     }
+    if (source == CanvasSource::None) {
+        throw DocumentError("画布图片来源无效");
+    }
+    if (source == CanvasSource::File && imagePath.empty()) {
+        throw DocumentError("文件来源的画布缺少图片路径");
+    }
     canvas_ = canvas;
-    imagePath_ = std::move(imagePath);
+    source_ = source;
+    if (source == CanvasSource::Sample || source == CanvasSource::Clipboard) {
+        imagePath_.clear();
+    } else {
+        imagePath_ = std::move(imagePath);
+    }
     items_.clear();
     nextId_ = 1;
     dirty_ = false;
     if (observer_ != nullptr) {
         observer_->onDocumentChanged();
     }
+}
+
+void AnnotationDocument::bindImageFile(std::wstring imagePath) {
+    if (!hasCanvas()) {
+        throw DocumentError("当前没有打开画布");
+    }
+    if (imagePath.empty()) {
+        throw DocumentError("绑定的图片路径不能为空");
+    }
+    imagePath_ = std::move(imagePath);
+    source_ = CanvasSource::File;
 }
 
 void AnnotationDocument::setNextId(int next) {

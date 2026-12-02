@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 
 #include "AnnotationStatistics.h"
 #include "FeedbackValidator.h"
@@ -92,7 +93,7 @@ void MainWindow::createMenus() {
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_SAVE_PROJECT_AS, L"项目另存为(&A)...");
     AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_EXPORT_JSON, L"导出反馈 JSON(&E)...\tCtrl+E");
-    AppendMenuW(fileMenu, MF_STRING, ID_FILE_COPY_JSON, L"复制反馈 JSON 到剪贴板(&C)");
+    AppendMenuW(fileMenu, MF_STRING, ID_FILE_COPY_JSON, L"复制反馈 JSON 与图片(&C)");
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_EXPORT_PREVIEW, L"导出批注预览图(PNG)...");
     AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_EXIT, L"退出(&X)\tAlt+F4");
@@ -195,7 +196,7 @@ void MainWindow::createControls(HINSTANCE instance) {
     btnValidate_ = createButton(L"规则校验", ID_ANALYZE_VALIDATE);
     btnStats_ = createButton(L"统计报告", ID_ANALYZE_STATS);
 
-    btnCopyJson_ = createButton(L"复制 JSON", ID_FILE_COPY_JSON);
+    btnCopyJson_ = createButton(L"复制 JSON+图", ID_FILE_COPY_JSON);
     btnExportJson_ = createButton(L"导出 JSON", ID_FILE_EXPORT_JSON);
     btnSaveProj_ = createButton(L"保存项目", ID_FILE_SAVE_PROJECT);
 
@@ -403,6 +404,8 @@ void MainWindow::updateTitleAndStatus() {
         docName = FileUtil::fileName(projectPath_);
     } else if (!doc_.imagePath().empty()) {
         docName = FileUtil::fileName(doc_.imagePath());
+    } else if (doc_.isClipboardCanvas()) {
+        docName = L"剪贴板图片";
     } else if (doc_.isSampleCanvas()) {
         docName = L"示例画布";
     } else {
@@ -474,11 +477,12 @@ void MainWindow::setTool(Tool tool) {
     syncToolButtons();
 }
 
-void MainWindow::resetWorkspace(SizeI size, const std::wstring& imagePath, const std::wstring& statusMsg) {
+void MainWindow::resetWorkspace(SizeI size, const std::wstring& imagePath, CanvasSource source,
+                                const std::wstring& statusMsg) {
     projectPath_.clear();
     history_.clear();
     canvas_.clearSmartBlockCache();
-    doc_.reset(size, imagePath);
+    doc_.reset(size, imagePath, source);
     canvas_.fitToWindow();
     setStatus(statusMsg);
 }
@@ -489,7 +493,8 @@ void MainWindow::openSampleCanvas() {
     }
     const SizeI size(1120, 760);
     image_.createSample(size);
-    resetWorkspace(size, L"", L"已创建示例商城画布，可直接点批注、框批注、智能选块或大爆炸");
+    resetWorkspace(size, L"", CanvasSource::Sample,
+                   L"已创建示例商城画布，可直接点批注、框批注、智能选块或大爆炸");
 }
 
 void MainWindow::openImageFile(const std::wstring& path) {
@@ -497,7 +502,7 @@ void MainWindow::openImageFile(const std::wstring& path) {
         return;
     }
     image_.loadFromFile(path);
-    resetWorkspace(image_.size(), path, L"已打开图片：" + FileUtil::fileName(path));
+    resetWorkspace(image_.size(), path, CanvasSource::File, L"已打开图片：" + FileUtil::fileName(path));
 }
 
 void MainWindow::openProjectFile(const std::wstring& path) {
@@ -508,7 +513,7 @@ void MainWindow::openProjectFile(const std::wstring& path) {
     ProjectSerializer ser;
     auto loaded = ser.load(bytes, path);
 
-    if (loaded.imagePath.empty()) {
+    if (loaded.isSample) {
         image_.createSample(loaded.canvas);
     } else {
         image_.loadFromFile(loaded.imagePath);
@@ -531,12 +536,17 @@ void MainWindow::openFileByPath(const std::wstring& path) {
 
 bool MainWindow::saveProjectToPath(const std::wstring& path) {
     commitCommentEdit();
-    const std::string json = ProjectSerializer().save(doc_);
-    FileUtil::writeAll(path, json);
+    const bool wasClipboard = doc_.isClipboardCanvas();
+    ProjectSerializer().saveToFile(doc_, image_, path);
     projectPath_ = path;
     doc_.markClean();
     updateTitleAndStatus();
-    setStatus(L"项目已保存：" + FileUtil::fileName(path));
+    if (wasClipboard) {
+        setStatus(L"项目已保存：" + FileUtil::fileName(path) + L"（已保存配套图片 " +
+                  FileUtil::fileName(doc_.imagePath()) + L"）");
+    } else {
+        setStatus(L"项目已保存：" + FileUtil::fileName(path));
+    }
     return true;
 }
 
@@ -572,7 +582,7 @@ void MainWindow::cmdPasteImage() {
     }
     image_.loadFromClipboard(hwnd());
     const SizeI sz = image_.size();
-    resetWorkspace(sz, L"",
+    resetWorkspace(sz, L"", CanvasSource::Clipboard,
                    L"已从剪贴板粘贴图片（" + std::to_wstring(sz.width) + L"×" + std::to_wstring(sz.height) + L"）");
 }
 
@@ -592,7 +602,9 @@ bool MainWindow::cmdSaveProject(bool saveAs) {
     }
     std::wstring target = projectPath_;
     if (saveAs || target.empty()) {
-        const std::wstring base = doc_.imagePath().empty() ? L"annotation" : FileUtil::baseName(doc_.imagePath());
+        const std::wstring base = !doc_.imagePath().empty()
+                                      ? FileUtil::baseName(doc_.imagePath())
+                                      : (doc_.isClipboardCanvas() ? L"clipboard" : L"annotation");
         target = FileDialog::saveFile(hwnd(), L"保存项目", L"EditHere Lite 项目 (*.ehproj)\0*.ehproj\0", L"ehproj",
                                       base + L".ehproj");
         if (target.empty()) {
@@ -623,26 +635,64 @@ void MainWindow::cmdExportFeedbackJson() {
     if (!runExportValidation()) {
         return;
     }
-    const std::wstring imgName = doc_.imagePath().empty() ? L"sample.png" : FileUtil::fileName(doc_.imagePath());
-    const std::wstring suggested = FileUtil::baseName(imgName) + L".feedback.json";
+    const std::wstring base = !doc_.imagePath().empty()
+                                  ? FileUtil::baseName(doc_.imagePath())
+                                  : (doc_.isClipboardCanvas() ? L"clipboard" : L"sample");
+    const std::wstring suggested = base + L".feedback.json";
     const std::wstring path =
         FileDialog::saveFile(hwnd(), L"导出反馈 JSON", L"JSON 文件 (*.json)\0*.json\0", L"json", suggested);
     if (path.empty()) {
         return;
     }
-    const JsonValue fb = FeedbackExporter().build(doc_, imgName);
-    FileUtil::writeAll(path, fb.dump(2));
-    setStatus(L"已导出 feedback-minimal-4 JSON：" + FileUtil::fileName(path));
+    const auto bundle = FeedbackExporter().exportBundle(doc_, image_, path);
+    setStatus(L"已导出 feedback-minimal-4 JSON：" + FileUtil::fileName(bundle.jsonPath) + L" + 图片 " +
+              bundle.imageFileName);
 }
 
 void MainWindow::cmdCopyFeedbackJson() {
     if (!runExportValidation()) {
         return;
     }
-    const std::wstring imgName = doc_.imagePath().empty() ? L"sample.png" : FileUtil::fileName(doc_.imagePath());
-    const JsonValue fb = FeedbackExporter().build(doc_, imgName);
-    if (Clipboard::copyText(hwnd(), TextUtil::toWide(fb.dump(2)))) {
-        setStatus(L"已复制 feedback-minimal-4 JSON 到剪贴板");
+    const std::wstring tempRoot = FileUtil::tempDirectory();
+    if (tempRoot.empty()) {
+        showError(L"复制失败", L"无法定位系统临时目录");
+        return;
+    }
+    const std::wstring bundleDir = FileUtil::joinPath(tempRoot, L"EditHereLite\\clipboard");
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(bundleDir), ec);
+    if (ec) {
+        showError(L"复制失败", L"无法创建临时导出目录");
+        return;
+    }
+
+    const std::wstring activeImg = doc_.imagePath();
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(bundleDir), ec)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const std::wstring ext = FileUtil::extensionOf(entry.path().wstring());
+        if (ext != L".json" && ext != L".png") {
+            continue;
+        }
+        if (!activeImg.empty() &&
+            TextUtil::toLower(entry.path().lexically_normal().wstring()) ==
+                TextUtil::toLower(std::filesystem::path(activeImg).lexically_normal().wstring())) {
+            continue;
+        }
+        std::error_code rmEc;
+        std::filesystem::remove(entry.path(), rmEc);
+    }
+
+    const std::wstring stem = !doc_.imagePath().empty()
+                                  ? FileUtil::baseName(doc_.imagePath())
+                                  : (doc_.isClipboardCanvas() ? L"clipboard" : L"sample");
+    const std::wstring bundleJsonPath = FileUtil::joinPath(bundleDir, stem + L".feedback.json");
+    const auto bundle = FeedbackExporter().exportBundle(doc_, image_, bundleJsonPath);
+
+    if (Clipboard::copyFeedbackBundle(hwnd(), TextUtil::toWide(bundle.json), {bundle.jsonPath, bundle.imagePath})) {
+        setStatus(L"已复制反馈 JSON 与图片文件（" + FileUtil::fileName(bundle.jsonPath) + L" + " +
+                  bundle.imageFileName + L"）到剪贴板");
     } else {
         showError(L"复制失败", L"无法写入系统剪贴板");
     }

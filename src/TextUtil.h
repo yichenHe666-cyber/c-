@@ -27,6 +27,12 @@ public:
     static std::wstring baseName(const std::wstring& path);
     static std::wstring directoryOf(const std::wstring& path);
     static std::wstring extensionOf(const std::wstring& path);
+    static std::wstring joinPath(const std::wstring& dir, const std::wstring& name);
+    static std::wstring siblingPath(const std::wstring& filePath, const std::wstring& siblingName);
+    static std::wstring relativePath(const std::wstring& targetPath, const std::wstring& baseDir);
+    static std::wstring resolveRelativePath(const std::wstring& storedPath, const std::wstring& baseDir);
+    static bool isSameDirectory(const std::wstring& dirA, const std::wstring& dirB);
+    static std::wstring tempDirectory();
     static bool exists(const std::wstring& path);
 
     // 以二进制方式读写整个文件（内容为 UTF-8 字节），失败时抛出 std::runtime_error。

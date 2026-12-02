@@ -304,6 +304,172 @@ static void testOopRefactors() {
     CHECK(FileUtil::extensionOf(L"C:\\dir\\demo.EHProj") == L".ehproj");
 }
 
+static void testP0PersistenceAndExport() {
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    CHECK(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
+
+    const std::filesystem::path tmpRoot = std::filesystem::path(L"build") / L"test_p0_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpRoot, ec);
+    std::filesystem::create_directories(tmpRoot, ec);
+
+    {
+        // 1. 构造一张带特征像素的自定义图片，模拟从剪贴板粘贴的画布。
+        const std::filesystem::path seedPng = tmpRoot / L"seed_custom.png";
+        {
+            Gdiplus::Bitmap custom(64, 48, PixelFormat32bppPARGB);
+            Gdiplus::Graphics g(&custom);
+            g.Clear(Gdiplus::Color(255, 17, 136, 221));
+            CLSID pngClsid{};
+            UINT cnt = 0;
+            UINT bytes = 0;
+            Gdiplus::GetImageEncodersSize(&cnt, &bytes);
+            std::vector<BYTE> buf(bytes);
+            auto* codecs = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+            Gdiplus::GetImageEncoders(cnt, bytes, codecs);
+            for (UINT i = 0; i < cnt; ++i) {
+                if (wcscmp(codecs[i].MimeType, L"image/png") == 0) {
+                    pngClsid = codecs[i].Clsid;
+                    break;
+                }
+            }
+            CHECK(custom.Save(seedPng.c_str(), &pngClsid, nullptr) == Gdiplus::Ok);
+        }
+
+        ImageResource clipImg;
+        clipImg.loadFromFile(seedPng.wstring());
+        AnnotationDocument clipDoc;
+        clipDoc.reset(clipImg.size(), L"", CanvasSource::Clipboard);
+        clipDoc.insert(0, std::make_unique<PointAnnotation>(clipDoc.allocateId(), PointI{5, 5}, L"保留特征像素"));
+
+        CHECK(clipDoc.isClipboardCanvas());
+        CHECK(!clipDoc.isSampleCanvas());
+        CHECK(clipDoc.imagePath().empty());
+
+        ProjectSerializer ser;
+        const std::filesystem::path clipProj = tmpRoot / L"clip.ehproj";
+        CHECK(throws([&] { ser.save(clipDoc, clipProj.wstring()); }));
+
+        ser.saveToFile(clipDoc, clipImg, clipProj.wstring());
+        const std::filesystem::path expectedClipPng = tmpRoot / L"clip.png";
+        CHECK(std::filesystem::exists(expectedClipPng));
+        CHECK(clipDoc.source() == CanvasSource::File);
+        CHECK(!clipDoc.isClipboardCanvas());
+        CHECK(FileUtil::fileName(clipDoc.imagePath()) == L"clip.png");
+
+        const JsonValue savedJson = JsonValue::parse(FileUtil::readAll(clipProj.wstring()));
+        CHECK(!savedJson.get("image").get("sample").asBool());
+        CHECK(savedJson.get("image").get("path").asString() == "clip.png");
+
+        auto loadedClip = ser.load(FileUtil::readAll(clipProj.wstring()), clipProj.wstring());
+        CHECK(!loadedClip.isSample);
+        AnnotationDocument reopenedDoc;
+        ser.apply(loadedClip, reopenedDoc);
+        CHECK(reopenedDoc.source() == CanvasSource::File);
+        CHECK(reopenedDoc.count() == 1);
+        ImageResource reopenedImg;
+        reopenedImg.loadFromFile(loadedClip.imagePath);
+        Gdiplus::Color px;
+        CHECK(reopenedImg.bitmap()->GetPixel(5, 5, &px) == Gdiplus::Ok);
+        CHECK(px.GetR() == 17 && px.GetG() == 136 && px.GetB() == 221);
+
+        // 2. 相对路径保存、整个文件夹移动后重开、以及旧版绝对路径兜底。
+        CHECK(FileUtil::relativePath(L"E:\\dir\\a.png", L"E:\\dir") == L"a.png");
+        CHECK(FileUtil::relativePath(L"E:\\dir\\imgs\\a.png", L"E:\\dir") == L"imgs/a.png");
+        CHECK(FileUtil::relativePath(L"E:\\assets\\a.png", L"E:\\dir\\sub") == L"../../assets/a.png");
+        CHECK(FileUtil::relativePath(L"e:\\dir\\imgs\\a.png", L"E:\\dir") == L"imgs/a.png");
+        CHECK(FileUtil::relativePath(L"C:\\dir\\a.png", L"D:\\dir") == L"C:\\dir\\a.png");
+
+        const std::filesystem::path rootA = tmpRoot / L"proj_a";
+        const std::filesystem::path rootB = tmpRoot / L"proj_b";
+        std::filesystem::create_directories(rootA / L"imgs", ec);
+        const std::filesystem::path shotPath = rootA / L"imgs" / L"shot.png";
+        clipImg.savePng(shotPath.wstring());
+
+        ImageResource shotImg;
+        shotImg.loadFromFile(shotPath.wstring());
+        AnnotationDocument fileDoc;
+        fileDoc.reset(shotImg.size(), shotPath.wstring(), CanvasSource::File);
+        fileDoc.insert(0, std::make_unique<PointAnnotation>(fileDoc.allocateId(), PointI{10, 10}, L"相对路径批注"));
+        const std::filesystem::path demoProjA = rootA / L"demo.ehproj";
+        ser.saveToFile(fileDoc, shotImg, demoProjA.wstring());
+
+        const JsonValue relJson = JsonValue::parse(FileUtil::readAll(demoProjA.wstring()));
+        CHECK(relJson.get("image").get("path").asString() == "imgs/shot.png");
+
+        std::filesystem::rename(rootA, rootB, ec);
+        CHECK(!ec);
+        const std::filesystem::path demoProjB = rootB / L"demo.ehproj";
+        auto movedLoaded = ser.load(FileUtil::readAll(demoProjB.wstring()), demoProjB.wstring());
+        CHECK(!movedLoaded.isSample);
+        CHECK(std::filesystem::exists(movedLoaded.imagePath));
+        CHECK(FileUtil::fileName(movedLoaded.imagePath) == L"shot.png");
+
+        // 兼容旧版：绝对路径失效时回退同目录同名图片
+        const std::filesystem::path legacyProj = rootB / L"imgs" / L"legacy.ehproj";
+        JsonValue legacy = JsonValue::parse(FileUtil::readAll(demoProjB.wstring()));
+        JsonValue legacyImage = legacy.get("image");
+        legacyImage.set("path", "Z:\\missing_folder\\shot.png");
+        legacy.set("image", legacyImage);
+        FileUtil::writeAll(legacyProj.wstring(), legacy.dump(2));
+        auto legacyLoaded = ser.load(FileUtil::readAll(legacyProj.wstring()), legacyProj.wstring());
+        CHECK(FileUtil::fileName(legacyLoaded.imagePath) == L"shot.png");
+        CHECK(std::filesystem::exists(legacyLoaded.imagePath));
+
+        // 3. 反馈导出包：剪贴板/示例/跨目录文件/同目录文件。
+        const std::filesystem::path outDir = tmpRoot / L"export_out";
+        std::filesystem::create_directories(outDir, ec);
+        FeedbackExporter exporter;
+
+        AnnotationDocument clipExportDoc;
+        clipExportDoc.reset(clipImg.size(), L"", CanvasSource::Clipboard);
+        clipExportDoc.insert(0, std::make_unique<GlobalAnnotation>(clipExportDoc.allocateId(), L"剪贴板导出"));
+        const auto clipBundle =
+            exporter.exportBundle(clipExportDoc, clipImg, (outDir / L"bug1.feedback.json").wstring());
+        CHECK(clipBundle.wroteCompanionImage);
+        CHECK(clipBundle.imageFileName == L"bug1.png");
+        CHECK(std::filesystem::exists(outDir / L"bug1.png"));
+        CHECK(std::filesystem::exists(outDir / L"bug1.feedback.json"));
+        CHECK(JsonValue::parse(clipBundle.json).get("image").asString() == "bug1.png");
+
+        ImageResource sampleImg;
+        sampleImg.createSample(SizeI{320, 200});
+        AnnotationDocument sampleDoc;
+        sampleDoc.reset(sampleImg.size(), L"", CanvasSource::Sample);
+        sampleDoc.insert(0, std::make_unique<GlobalAnnotation>(sampleDoc.allocateId(), L"示例导出"));
+        const auto sampleBundle = exporter.exportBundle(sampleDoc, sampleImg, (outDir / L"demo.json").wstring());
+        CHECK(sampleBundle.wroteCompanionImage);
+        CHECK(sampleBundle.imageFileName == L"demo.png");
+        CHECK(std::filesystem::exists(outDir / L"demo.png"));
+        CHECK(JsonValue::parse(sampleBundle.json).get("image").asString() == "demo.png");
+
+        const std::filesystem::path movedShotPath = rootB / L"imgs" / L"shot.png";
+        ImageResource movedShotImg;
+        movedShotImg.loadFromFile(movedShotPath.wstring());
+        AnnotationDocument movedFileDoc;
+        movedFileDoc.reset(movedShotImg.size(), movedShotPath.wstring(), CanvasSource::File);
+        movedFileDoc.insert(0, std::make_unique<GlobalAnnotation>(movedFileDoc.allocateId(), L"文件导出"));
+
+        const auto diffDirBundle =
+            exporter.exportBundle(movedFileDoc, movedShotImg, (outDir / L"other.feedback.json").wstring());
+        CHECK(diffDirBundle.wroteCompanionImage);
+        CHECK(diffDirBundle.imageFileName == L"other.png");
+        CHECK(std::filesystem::exists(outDir / L"other.png"));
+        CHECK(JsonValue::parse(diffDirBundle.json).get("image").asString() == "other.png");
+
+        const auto sameDirBundle =
+            exporter.exportBundle(movedFileDoc, movedShotImg, (rootB / L"imgs" / L"same.feedback.json").wstring());
+        CHECK(!sameDirBundle.wroteCompanionImage);
+        CHECK(sameDirBundle.imageFileName == L"shot.png");
+        CHECK(!std::filesystem::exists(rootB / L"imgs" / L"same.png"));
+        CHECK(JsonValue::parse(sameDirBundle.json).get("image").asString() == "shot.png");
+    }
+
+    std::filesystem::remove_all(tmpRoot, ec);
+    Gdiplus::GdiplusShutdown(token);
+}
+
 int main() {
     testJson();
     testDocumentAndCommands();
@@ -312,6 +478,7 @@ int main() {
     testBlockDetectorAndPreview();
     testStressOperations();
     testOopRefactors();
+    testP0PersistenceAndExport();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

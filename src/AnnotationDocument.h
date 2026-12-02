@@ -20,6 +20,13 @@ public:
     virtual void onDocumentChanged() = 0;
 };
 
+enum class CanvasSource {
+    None,
+    Sample,
+    File,
+    Clipboard,
+};
+
 class AnnotationDocument {
 public:
     static constexpr int kMaxAnnotations = 1000;  // 与反馈格式中编号上限一致
@@ -27,11 +34,17 @@ public:
 
     // 打开新画布，清空所有批注。imagePath 为空表示内置示例画布。
     void reset(SizeI canvas, std::wstring imagePath);
+    void reset(SizeI canvas, std::wstring imagePath, CanvasSource source);
+
+    // 剪贴板画布在保存项目写入配套 PNG 后，转为绑定文件来源（保留批注与 dirty 状态）。
+    void bindImageFile(std::wstring imagePath);
 
     bool hasCanvas() const { return !canvas_.isEmpty(); }
     SizeI canvas() const { return canvas_; }
     const std::wstring& imagePath() const { return imagePath_; }
-    bool isSampleCanvas() const { return hasCanvas() && imagePath_.empty(); }
+    CanvasSource source() const { return source_; }
+    bool isSampleCanvas() const { return hasCanvas() && source_ == CanvasSource::Sample; }
+    bool isClipboardCanvas() const { return hasCanvas() && source_ == CanvasSource::Clipboard; }
 
     int allocateId() { return nextId_++; }
     int peekNextId() const { return nextId_; }
@@ -65,6 +78,7 @@ private:
 
     SizeI canvas_;
     std::wstring imagePath_;
+    CanvasSource source_ = CanvasSource::None;
     std::vector<std::unique_ptr<Annotation>> items_;
     int nextId_ = 1;
     bool dirty_ = false;
