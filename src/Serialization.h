@@ -23,6 +23,9 @@ public:
     };
 
     std::string save(const AnnotationDocument& doc, const std::wstring& projectPath = L"") const;
+    // 生成项目快照 JSON（不修改 doc 状态）；若剪贴板画布提供了 overrideImagePath，则绑定到该路径。
+    std::string saveSnapshot(const AnnotationDocument& doc, const std::wstring& projectPath,
+                             const std::wstring& overrideImagePath = L"") const;
     // 保存项目文件；若画布来自剪贴板，会先将图片保存为同目录同名 PNG 并绑定为文件来源。
     void saveToFile(AnnotationDocument& doc, const ImageResource& image, const std::wstring& projectPath) const;
     // 解析并校验项目文件；projectPath 用于解析相对路径及在图片被移动时按同目录查找。

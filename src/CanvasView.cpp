@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "Win32Helper.h"
+
 using namespace Gdiplus;
 
 CanvasView::CanvasView(AnnotationDocument& doc, CommandHistory& history, ImageResource& image)
@@ -33,8 +35,12 @@ bool CanvasView::createChild(HINSTANCE instance, HWND parent) {
     if (!registerClass(instance, className, nullptr, LoadCursorW(nullptr, IDC_ARROW))) {
         return false;
     }
-    return create(instance, className, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WS_EX_CLIENTEDGE, 0, 0, 100, 100,
-                  parent, nullptr) != nullptr;
+    if (create(instance, className, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP, WS_EX_CLIENTEDGE, 0, 0, 100, 100,
+               parent, nullptr) == nullptr) {
+        return false;
+    }
+    dpi_ = DpiHelper::windowDpi(hwnd());
+    return true;
 }
 
 void CanvasView::setTool(Tool tool) {
@@ -63,6 +69,21 @@ void CanvasView::clearSmartBlockCache() {
     smartBlocks_.clear();
     smartBlocksReady_ = false;
     hoverBlockIndex_ = -1;
+    invalidateImageCache();
+}
+
+void CanvasView::invalidateImageCache() {
+    scaledCache_.reset();
+    scaledCacheRevision_ = 0;
+    scaledCacheW_ = 0;
+    scaledCacheH_ = 0;
+}
+
+void CanvasView::setDpi(UINT dpi) {
+    if (dpi > 0 && dpi != dpi_) {
+        dpi_ = dpi;
+        invalidate();
+    }
 }
 
 void CanvasView::ensureSmartBlocks() {
@@ -103,7 +124,7 @@ void CanvasView::fitToWindow() {
     if (img.isEmpty() || rc.right <= 0 || rc.bottom <= 0) {
         return;
     }
-    const double margin = 24.0;
+    const double margin = 24.0 * DpiHelper::scaleFactor(dpi_);
     const double sx = (rc.right - margin * 2) / img.width;
     const double sy = (rc.bottom - margin * 2) / img.height;
     view_.scale = clampDouble(std::min(sx, sy), kMinZoom, 1.0);
@@ -149,7 +170,7 @@ void CanvasView::cancelInteraction() {
 }
 
 int CanvasView::tolerance() const {
-    return std::max(2, static_cast<int>(std::ceil(6.0 / view_.scale)));
+    return std::max(2, static_cast<int>(std::ceil(6.0 * DpiHelper::scaleFactor(dpi_) / view_.scale)));
 }
 
 // ------------------------------------------------------------------ 绘制
@@ -175,11 +196,77 @@ void CanvasView::paint() {
     EndPaint(hwnd(), &ps);
 }
 
+void CanvasView::drawBaseImage(Graphics& g, int viewW, int viewH, const RectF& imgRect) {
+    const REAL visL = std::max(0.0f, imgRect.X);
+    const REAL visT = std::max(0.0f, imgRect.Y);
+    const REAL visR = std::min(static_cast<REAL>(viewW), imgRect.X + imgRect.Width);
+    const REAL visB = std::min(static_cast<REAL>(viewH), imgRect.Y + imgRect.Height);
+    if (visR <= visL || visB <= visT || imgRect.Width <= 0.0f || imgRect.Height <= 0.0f) {
+        return;
+    }
+
+    const int targetW = std::max(1, static_cast<int>(std::lround(imgRect.Width)));
+    const int targetH = std::max(1, static_cast<int>(std::lround(imgRect.Height)));
+    const bool useCache = view_.scale < 2.0 && static_cast<long long>(targetW) * targetH <= 16000000LL;
+
+    if (useCache) {
+        if (!scaledCache_ || scaledCacheRevision_ != image_.revision() || scaledCacheW_ != targetW ||
+            scaledCacheH_ != targetH) {
+            auto cache = std::make_unique<Bitmap>(targetW, targetH, PixelFormat32bppPARGB);
+            if (cache->GetLastStatus() == Ok) {
+                Graphics cg(cache.get());
+                cg.SetInterpolationMode(InterpolationModeHighQualityBilinear);
+                cg.SetPixelOffsetMode(PixelOffsetModeHalf);
+                cg.DrawImage(image_.bitmap(), 0, 0, targetW, targetH);
+                scaledCache_ = std::move(cache);
+                scaledCacheRevision_ = image_.revision();
+                scaledCacheW_ = targetW;
+                scaledCacheH_ = targetH;
+            }
+        }
+        if (scaledCache_) {
+            const REAL sx1 =
+                std::clamp((visL - imgRect.X) * static_cast<REAL>(scaledCacheW_) / imgRect.Width, 0.0f,
+                           static_cast<REAL>(scaledCacheW_));
+            const REAL sy1 =
+                std::clamp((visT - imgRect.Y) * static_cast<REAL>(scaledCacheH_) / imgRect.Height, 0.0f,
+                           static_cast<REAL>(scaledCacheH_));
+            const REAL sx2 =
+                std::clamp((visR - imgRect.X) * static_cast<REAL>(scaledCacheW_) / imgRect.Width, sx1,
+                           static_cast<REAL>(scaledCacheW_));
+            const REAL sy2 =
+                std::clamp((visB - imgRect.Y) * static_cast<REAL>(scaledCacheH_) / imgRect.Height, sy1,
+                           static_cast<REAL>(scaledCacheH_));
+            g.SetInterpolationMode(InterpolationModeNearestNeighbor);
+            g.SetPixelOffsetMode(PixelOffsetModeHalf);
+            g.DrawImage(scaledCache_.get(), RectF(visL, visT, visR - visL, visB - visT), sx1, sy1, sx2 - sx1,
+                        sy2 - sy1, UnitPixel);
+            return;
+        }
+    }
+
+    const int srcW = doc_.canvas().width;
+    const int srcH = doc_.canvas().height;
+    const int ix1 = std::clamp(static_cast<int>(std::floor((visL - imgRect.X) / view_.scale)), 0, srcW);
+    const int iy1 = std::clamp(static_cast<int>(std::floor((visT - imgRect.Y) / view_.scale)), 0, srcH);
+    const int ix2 = std::clamp(static_cast<int>(std::ceil((visR - imgRect.X) / view_.scale)), ix1, srcW);
+    const int iy2 = std::clamp(static_cast<int>(std::ceil((visB - imgRect.Y) / view_.scale)), iy1, srcH);
+    if (ix2 <= ix1 || iy2 <= iy1) {
+        return;
+    }
+    const RectF subDst = view_.toScreen(RectI(ix1, iy1, ix2, iy2));
+    g.SetInterpolationMode(view_.scale >= 2.0 ? InterpolationModeNearestNeighbor : InterpolationModeHighQualityBilinear);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.DrawImage(image_.bitmap(), subDst, static_cast<REAL>(ix1), static_cast<REAL>(iy1),
+                static_cast<REAL>(ix2 - ix1), static_cast<REAL>(iy2 - iy1), UnitPixel);
+}
+
 void CanvasView::paintScene(Graphics& g, int width, int height) {
     g.Clear(Color(255, 60, 63, 70));
+    const float dpiScale = DpiHelper::scaleFactor(dpi_);
     if (!doc_.hasCanvas() || !image_.isLoaded()) {
         FontFamily family(L"Microsoft YaHei");
-        Font font(&family, 16.0f, FontStyleRegular, UnitPixel);
+        Font font(&family, 16.0f * dpiScale, FontStyleRegular, UnitPixel);
         SolidBrush brush(Color(255, 200, 200, 200));
         StringFormat format;
         format.SetAlignment(StringAlignmentCenter);
@@ -189,21 +276,20 @@ void CanvasView::paintScene(Graphics& g, int width, int height) {
         return;
     }
 
-    g.SetInterpolationMode(view_.scale >= 2.0 ? InterpolationModeNearestNeighbor : InterpolationModeHighQualityBilinear);
-    g.SetPixelOffsetMode(PixelOffsetModeHalf);
     const RectF imgRect = view_.toScreen(RectI(0, 0, doc_.canvas().width, doc_.canvas().height));
+    const REAL shadowOff = 4.0f * dpiScale;
     SolidBrush shadow(Color(90, 0, 0, 0));
-    g.FillRectangle(&shadow, imgRect.X + 4, imgRect.Y + 4, imgRect.Width, imgRect.Height);
-    g.DrawImage(image_.bitmap(), imgRect);
+    g.FillRectangle(&shadow, imgRect.X + shadowOff, imgRect.Y + shadowOff, imgRect.Width, imgRect.Height);
+    drawBaseImage(g, width, height, imgRect);
 
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintAntiAlias);
 
-    doc_.render(g, view_, image_.bitmap(), selectedId_);
+    doc_.render(g, view_, image_.bitmap(), selectedId_, dpiScale);
 
     if (drag_ == Drag::CreateRegion) {
         const RectI band = RectI::fromPoints(dragImage_, lastImage_);
-        Pen pen(Color(255, 37, 99, 235), 1.5f);
+        Pen pen(Color(255, 37, 99, 235), 1.5f * dpiScale);
         pen.SetDashStyle(DashStyleDash);
         SolidBrush fill(Color(40, 37, 99, 235));
         g.FillRectangle(&fill, view_.toScreen(band));
@@ -211,7 +297,7 @@ void CanvasView::paintScene(Graphics& g, int width, int height) {
     } else if (tool_ == Tool::SmartRegion && hoverBlockIndex_ >= 0 &&
                static_cast<size_t>(hoverBlockIndex_) < smartBlocks_.size()) {
         const RectF rc = view_.toScreen(smartBlocks_[static_cast<size_t>(hoverBlockIndex_)]);
-        Pen pen(Color(255, 16, 185, 129), 2.0f);
+        Pen pen(Color(255, 16, 185, 129), 2.0f * dpiScale);
         pen.SetDashStyle(DashStyleDash);
         SolidBrush fill(Color(45, 16, 185, 129));
         g.FillRectangle(&fill, rc);

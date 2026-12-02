@@ -43,6 +43,7 @@ struct PaintContext {
     const ViewTransform& view;
     Gdiplus::Bitmap* image;  // 原始图片，用于“大爆炸”时绘制被移动的像素块
     bool selected;
+    float dpiScale = 1.0f;
 };
 
 class Annotation {
@@ -98,7 +99,7 @@ public:
 protected:
     JsonValue feedbackBase(const char* kind) const;
     JsonValue projectBase(const char* type) const;
-    void paintBadge(Gdiplus::Graphics& g, Gdiplus::PointF at, Gdiplus::Color color) const;
+    void paintBadge(Gdiplus::Graphics& g, Gdiplus::PointF at, Gdiplus::Color color, float dpiScale = 1.0f) const;
 
     static JsonValue rectToJson(const RectI& r);
     static RectI rectFromJson(const JsonValue& json);

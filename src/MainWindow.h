@@ -2,10 +2,13 @@
 // 实现 DocumentObserver 与 CanvasListener 接口，协调文档、撤销历史与图片资源。
 #pragma once
 
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "AnnotationDocument.h"
+#include "AppState.h"
 #include "CanvasView.h"
 #include "Commands.h"
 #include "ImageResource.h"
@@ -24,6 +27,9 @@ public:
         ID_FILE_COPY_JSON,
         ID_FILE_EXPORT_PREVIEW,
         ID_FILE_EXIT,
+
+        ID_FILE_RECENT_BASE = 1050,
+        ID_FILE_RECENT_CLEAR = 1060,
 
         ID_EDIT_UNDO = 1101,
         ID_EDIT_REDO,
@@ -57,6 +63,8 @@ public:
     ~MainWindow() override;
 
     bool createMain(HINSTANCE instance, int cmdShow);
+    void enableSessionPersistence(const std::wstring& appDataDir);
+    bool promptRecoveryIfAvailable();
     HACCEL acceleratorTable() const { return accel_; }
     HWND commentEditHwnd() const { return commentEdit_; }
 
@@ -87,8 +95,17 @@ protected:
 private:
     static constexpr int kPanelWidth = 336;
     static constexpr int kMargin = 10;
+    static constexpr UINT_PTR kAutoSaveTimerId = 1;
+    static constexpr UINT kAutoSaveIntervalMs = 30000;
 
+    int dp(int px) const;
+    void recreateFonts();
     void createMenus();
+    void rebuildRecentMenu();
+    void recordRecentFile(const std::wstring& path);
+    void clearAutoSave();
+    void performAutoSave();
+    void onDpiChanged(UINT newDpi, const RECT* suggestedRect);
     void createControls(HINSTANCE instance);
     HWND createLabel(const wchar_t* text, bool bold = false);
     HWND createButton(const wchar_t* text, WORD id);
@@ -131,6 +148,8 @@ private:
     CommandHistory history_;
     ImageResource image_;
     CanvasView canvas_;
+    std::unique_ptr<RecentFiles> recentFiles_;
+    std::unique_ptr<AutoSaveStore> autoSave_;
 
     std::wstring projectPath_;
     std::wstring statusText_ = L"就绪";
@@ -138,9 +157,13 @@ private:
     bool commentDirty_ = false;
     bool updatingUi_ = false;
     bool firstLayout_ = true;
+    UINT dpi_ = 96;
+    uint64_t docChangeSeq_ = 0;
+    uint64_t lastAutoSavedSeq_ = 0;
 
     HINSTANCE instance_ = nullptr;
     HMENU menuBar_ = nullptr;
+    HMENU recentMenu_ = nullptr;
     HACCEL accel_ = nullptr;
     HFONT uiFont_ = nullptr;
     HFONT boldFont_ = nullptr;

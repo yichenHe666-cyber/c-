@@ -2,6 +2,7 @@
 // 封装 GDI+ Bitmap 的生命周期，其他类只拿到只读指针。
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -14,7 +15,11 @@ class ImageResource {
 public:
     // 从文件加载（PNG/JPG/BMP/GIF），复制到内存中，避免锁定源文件。失败抛出 std::runtime_error。
     void loadFromFile(const std::wstring& path);
-    // 从系统剪贴板读取图片（支持截图后直接 Ctrl+V 粘贴）。
+    // 从编码图片字节流（PNG/JPG/BMP/GIF）加载，便于解析剪贴板 PNG 或内存数据。
+    void loadFromEncodedBytes(const void* data, size_t size);
+    // 从 DIB（CF_DIB / CF_DIBV5）字节加载，保留 32 位透明通道并兼容全 0 Alpha 的旧式 DIB。
+    void loadFromDibBytes(const void* data, size_t size);
+    // 从系统剪贴板读取图片（依次尝试 PNG、CF_DIBV5、CF_DIB、CF_HDROP、CF_BITMAP）。
     void loadFromClipboard(HWND owner);
     // 生成一张模拟网页界面的示例图，没有图片时也能演示全部功能。
     void createSample(SizeI size);
@@ -25,6 +30,7 @@ public:
     bool isLoaded() const { return bitmap_ != nullptr; }
     SizeI size() const;
     Gdiplus::Bitmap* bitmap() const { return bitmap_.get(); }
+    uint64_t revision() const { return revision_; }
 
 private:
     static std::unique_ptr<Gdiplus::Bitmap> cloneBitmap(Gdiplus::Bitmap* source, const char* sizeErr,
@@ -33,4 +39,5 @@ private:
     static bool findEncoder(const wchar_t* mimeType, CLSID& out);
 
     std::unique_ptr<Gdiplus::Bitmap> bitmap_;
+    uint64_t revision_ = 0;
 };

@@ -1,5 +1,7 @@
 // 业务层单元测试（无需界面）：JSON、文档、命令、校验、导出、统计。
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <random>
@@ -8,6 +10,7 @@
 
 #include "../src/AnnotationDocument.h"
 #include "../src/AnnotationStatistics.h"
+#include "../src/AppState.h"
 #include "../src/BlockDetector.h"
 #include "../src/Commands.h"
 #include "../src/FeedbackValidator.h"
@@ -470,6 +473,226 @@ static void testP0PersistenceAndExport() {
     Gdiplus::GdiplusShutdown(token);
 }
 
+static void testP1ExperienceAndPerformance() {
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    CHECK(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
+
+    const std::filesystem::path tmpRoot = std::filesystem::path(L"build") / L"test_p1_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpRoot, ec);
+    std::filesystem::create_directories(tmpRoot, ec);
+
+    {
+        // 1. 图片修订版本号、PNG 字节流解码与 Alpha 保留
+        const std::filesystem::path alphaPngPath = tmpRoot / L"alpha.png";
+        {
+            Gdiplus::Bitmap bmp(32, 24, PixelFormat32bppARGB);
+            Gdiplus::Graphics g(&bmp);
+            g.Clear(Gdiplus::Color(255, 10, 20, 30));
+            bmp.SetPixel(3, 4, Gdiplus::Color(128, 40, 120, 200));
+
+            CLSID pngClsid{};
+            UINT cnt = 0;
+            UINT bytes = 0;
+            Gdiplus::GetImageEncodersSize(&cnt, &bytes);
+            std::vector<BYTE> buf(bytes);
+            auto* codecs = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+            Gdiplus::GetImageEncoders(cnt, bytes, codecs);
+            for (UINT i = 0; i < cnt; ++i) {
+                if (wcscmp(codecs[i].MimeType, L"image/png") == 0) {
+                    pngClsid = codecs[i].Clsid;
+                    break;
+                }
+            }
+            CHECK(bmp.Save(alphaPngPath.c_str(), &pngClsid, nullptr) == Gdiplus::Ok);
+        }
+
+        const std::string pngBytes = FileUtil::readAll(alphaPngPath.wstring());
+        ImageResource img;
+        CHECK(img.revision() == 0);
+        img.loadFromEncodedBytes(pngBytes.data(), pngBytes.size());
+        CHECK(img.revision() == 1);
+        CHECK(img.size().width == 32 && img.size().height == 24);
+        Gdiplus::Color px;
+        CHECK(img.bitmap()->GetPixel(3, 4, &px) == Gdiplus::Ok);
+        CHECK(px.GetA() == 128);
+        CHECK(std::abs(static_cast<int>(px.GetR()) - 40) <= 2);
+        CHECK(std::abs(static_cast<int>(px.GetG()) - 120) <= 2);
+        CHECK(std::abs(static_cast<int>(px.GetB()) - 200) <= 2);
+
+        // 2. 32bpp BITMAPV5HEADER DIB：保留半透明 Alpha
+        {
+            const int w = 4;
+            const int h = 4;
+            std::vector<BYTE> dib(sizeof(BITMAPV5HEADER) + static_cast<size_t>(w * h * 4), 0);
+            BITMAPV5HEADER v5{};
+            v5.bV5Size = sizeof(BITMAPV5HEADER);
+            v5.bV5Width = w;
+            v5.bV5Height = h;  // bottom-up
+            v5.bV5Planes = 1;
+            v5.bV5BitCount = 32;
+            v5.bV5Compression = BI_RGB;
+            v5.bV5RedMask = 0x00FF0000u;
+            v5.bV5GreenMask = 0x0000FF00u;
+            v5.bV5BlueMask = 0x000000FFu;
+            v5.bV5AlphaMask = 0xFF000000u;
+            std::memcpy(dib.data(), &v5, sizeof(v5));
+            auto* pixels = reinterpret_cast<DWORD*>(dib.data() + sizeof(BITMAPV5HEADER));
+            for (int i = 0; i < w * h; ++i) {
+                pixels[i] = 0xFF0A141Eu;
+            }
+            // top-down (1, 1) -> bottom-up row (h - 1 - 1) = 2
+            pixels[2 * w + 1] = (128u << 24) | (50u << 16) | (100u << 8) | 200u;
+
+            img.loadFromDibBytes(dib.data(), dib.size());
+            CHECK(img.revision() == 2);
+            CHECK(img.bitmap()->GetPixel(1, 1, &px) == Gdiplus::Ok);
+            CHECK(px.GetA() == 128);
+            CHECK(std::abs(static_cast<int>(px.GetR()) - 50) <= 2);
+            CHECK(std::abs(static_cast<int>(px.GetG()) - 100) <= 2);
+            CHECK(std::abs(static_cast<int>(px.GetB()) - 200) <= 2);
+
+            // 全 0 Alpha 旧式 32bpp DIB 应按不透明处理
+            for (int i = 0; i < w * h; ++i) {
+                pixels[i] = (0x1Eu << 16) | (0x5Au << 8) | 0x96u;
+            }
+            img.loadFromDibBytes(dib.data(), dib.size());
+            CHECK(img.revision() == 3);
+            CHECK(img.bitmap()->GetPixel(2, 2, &px) == Gdiplus::Ok);
+            CHECK(px.GetA() == 255 && px.GetR() == 0x1E && px.GetG() == 0x5A && px.GetB() == 0x96);
+        }
+
+        // 3. 24bpp CF_DIB (4 字节对齐行步长) 解码与异常保护
+        {
+            const int w = 3;
+            const int h = 2;
+            const size_t stride = 12;  // ((3 * 3 + 3) / 4) * 4
+            std::vector<BYTE> dib24(sizeof(BITMAPINFOHEADER) + stride * h, 0);
+            BITMAPINFOHEADER bih{};
+            bih.biSize = sizeof(BITMAPINFOHEADER);
+            bih.biWidth = w;
+            bih.biHeight = h;  // bottom-up
+            bih.biPlanes = 1;
+            bih.biBitCount = 24;
+            bih.biCompression = BI_RGB;
+            std::memcpy(dib24.data(), &bih, sizeof(bih));
+            // bottom-up row 1 对应 top-down y=0
+            BYTE* topRow = dib24.data() + sizeof(BITMAPINFOHEADER) + stride;
+            topRow[0] = 33;  // B
+            topRow[1] = 22;  // G
+            topRow[2] = 11;  // R
+
+            img.loadFromDibBytes(dib24.data(), dib24.size());
+            CHECK(img.revision() == 4);
+            CHECK(img.bitmap()->GetPixel(0, 0, &px) == Gdiplus::Ok);
+            CHECK(px.GetA() == 255 && px.GetR() == 11 && px.GetG() == 22 && px.GetB() == 33);
+
+            const BYTE badDib[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            CHECK(throws([&] { img.loadFromDibBytes(badDib, sizeof(badDib)); }));
+        }
+
+        // 4. RecentFiles 持久化、去重与上限
+        const std::wstring appDir = (tmpRoot / L"appdata").wstring();
+        {
+            RecentFiles recent(appDir);
+            for (int i = 0; i < 10; ++i) {
+                recent.add(L"E:\\dir\\file_" + std::to_wstring(i) + L".png");
+            }
+            CHECK(recent.items().size() == RecentFiles::kMaxEntries);
+            CHECK(recent.items().front() == L"E:\\dir\\file_9.png");
+
+            recent.add(L"e:\\dir\\file_5.png");
+            CHECK(recent.items().size() == RecentFiles::kMaxEntries);
+            CHECK(recent.items().front() == L"e:\\dir\\file_5.png");
+
+            RecentFiles reloaded(appDir);
+            reloaded.load();
+            CHECK(reloaded.items().size() == RecentFiles::kMaxEntries);
+            CHECK(reloaded.items().front() == L"e:\\dir\\file_5.png");
+
+            reloaded.remove(L"E:\\dir\\file_5.png");
+            CHECK(reloaded.items().size() == RecentFiles::kMaxEntries - 1);
+            reloaded.clear();
+            CHECK(reloaded.items().empty());
+
+            RecentFiles reloadedEmpty(appDir);
+            reloadedEmpty.load();
+            CHECK(reloadedEmpty.items().empty());
+
+            FileUtil::writeAll(FileUtil::joinPath(appDir, L"recent.json"), "{broken json");
+            reloadedEmpty.load();
+            CHECK(reloadedEmpty.items().empty());
+        }
+
+        // 5. AutoSaveStore 崩溃自动恢复（剪贴板画布 & 文件画布）
+        {
+            AutoSaveStore store(appDir);
+            CHECK(!store.hasRecovery());
+
+            ImageResource clipSrc;
+            {
+                Gdiplus::Bitmap bmp(20, 20, PixelFormat32bppPARGB);
+                Gdiplus::Graphics g(&bmp);
+                g.Clear(Gdiplus::Color(255, 77, 88, 99));
+                const std::filesystem::path seed = tmpRoot / L"autosave_seed.png";
+                CLSID pngClsid{};
+                UINT cnt = 0;
+                UINT bytes = 0;
+                Gdiplus::GetImageEncodersSize(&cnt, &bytes);
+                std::vector<BYTE> buf(bytes);
+                auto* codecs = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+                Gdiplus::GetImageEncoders(cnt, bytes, codecs);
+                for (UINT i = 0; i < cnt; ++i) {
+                    if (wcscmp(codecs[i].MimeType, L"image/png") == 0) {
+                        pngClsid = codecs[i].Clsid;
+                        break;
+                    }
+                }
+                CHECK(bmp.Save(seed.c_str(), &pngClsid, nullptr) == Gdiplus::Ok);
+                clipSrc.loadFromFile(seed.wstring());
+            }
+
+            AnnotationDocument clipDoc;
+            clipDoc.reset(clipSrc.size(), L"", CanvasSource::Clipboard);
+            store.saveSnapshot(clipDoc, clipSrc, L"");  // 无批注且未修改，不应写入
+            CHECK(!store.hasRecovery());
+
+            clipDoc.insert(0, std::make_unique<PointAnnotation>(clipDoc.allocateId(), PointI{2, 3}, L"崩溃前批注"));
+            store.saveSnapshot(clipDoc, clipSrc, L"");
+            CHECK(clipDoc.isClipboardCanvas());  // 不改变内存中的画布来源
+            CHECK(store.hasRecovery());
+
+            auto rec = store.loadRecovery();
+            CHECK(rec.wasClipboard);
+            CHECK(rec.originalProjectPath.empty());
+            CHECK(rec.project.annotations.size() == 1);
+            CHECK(rec.project.annotations[0]->comment() == L"崩溃前批注");
+            ImageResource recImg;
+            recImg.loadFromFile(rec.project.imagePath);
+            CHECK(recImg.bitmap()->GetPixel(2, 3, &px) == Gdiplus::Ok);
+            CHECK(px.GetR() == 77 && px.GetG() == 88 && px.GetB() == 99);
+
+            const std::filesystem::path origImgPath = tmpRoot / L"orig_file.png";
+            clipSrc.savePng(origImgPath.wstring());
+            AnnotationDocument fileDoc;
+            fileDoc.reset(clipSrc.size(), origImgPath.wstring(), CanvasSource::File);
+            fileDoc.insert(0, std::make_unique<GlobalAnnotation>(fileDoc.allocateId(), L"文件恢复"));
+            store.saveSnapshot(fileDoc, clipSrc, L"E:\\proj\\demo.ehproj");
+            auto rec2 = store.loadRecovery();
+            CHECK(!rec2.wasClipboard);
+            CHECK(rec2.originalProjectPath == L"E:\\proj\\demo.ehproj");
+            CHECK(rec2.project.annotations.size() == 1);
+
+            store.clear();
+            CHECK(!store.hasRecovery());
+        }
+    }
+
+    std::filesystem::remove_all(tmpRoot, ec);
+    Gdiplus::GdiplusShutdown(token);
+}
+
 int main() {
     testJson();
     testDocumentAndCommands();
@@ -479,6 +702,7 @@ int main() {
     testStressOperations();
     testOopRefactors();
     testP0PersistenceAndExport();
+    testP1ExperienceAndPerformance();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

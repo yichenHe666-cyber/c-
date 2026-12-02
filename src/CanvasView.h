@@ -1,6 +1,7 @@
 // 画布视图：显示图片与批注，处理鼠标交互（创建、选择、拖动、大爆炸、缩放、平移）。
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -44,8 +45,10 @@ public:
     void zoomBy(double factor);
     double zoom() const { return view_.scale; }
     void cancelInteraction();
-    // 切换图片或新建画布后清空智能选块缓存。
+    // 切换图片或新建画布后清空智能选块缓存和缩放底图缓存。
     void clearSmartBlockCache();
+    void invalidateImageCache();
+    void setDpi(UINT dpi);
 
 protected:
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) override;
@@ -55,6 +58,7 @@ private:
 
     void paint();
     void paintScene(Gdiplus::Graphics& g, int width, int height);
+    void drawBaseImage(Gdiplus::Graphics& g, int viewW, int viewH, const Gdiplus::RectF& imgRect);
     void onButtonDown(int x, int y, bool middle);
     void onMouseMove(int x, int y);
     void onButtonUp(int x, int y);
@@ -99,6 +103,11 @@ private:
     std::unique_ptr<Annotation> before_;  // 拖动开始前的快照，用于生成撤销命令
     bool dragChanged_ = false;
     bool spaceDown_ = false;
+    UINT dpi_ = 96;
 
     std::unique_ptr<Gdiplus::Bitmap> backBuffer_;
+    std::unique_ptr<Gdiplus::Bitmap> scaledCache_;
+    uint64_t scaledCacheRevision_ = 0;
+    int scaledCacheW_ = 0;
+    int scaledCacheH_ = 0;
 };

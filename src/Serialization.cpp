@@ -10,24 +10,38 @@
 // ================================================================== ProjectSerializer
 
 std::string ProjectSerializer::save(const AnnotationDocument& doc, const std::wstring& projectPath) const {
+    return saveSnapshot(doc, projectPath, L"");
+}
+
+std::string ProjectSerializer::saveSnapshot(const AnnotationDocument& doc, const std::wstring& projectPath,
+                                            const std::wstring& overrideImagePath) const {
     if (!doc.hasCanvas()) {
         throw DocumentError("没有可保存的画布");
     }
-    if (doc.isClipboardCanvas()) {
-        throw DocumentError("剪贴板图片尚未保存为文件，无法直接保存项目");
+    const bool isSample = doc.isSampleCanvas();
+    std::wstring effectiveImagePath;
+    if (!isSample) {
+        if (doc.isClipboardCanvas()) {
+            if (overrideImagePath.empty()) {
+                throw DocumentError("剪贴板图片尚未保存为文件，无法直接保存项目");
+            }
+            effectiveImagePath = overrideImagePath;
+        } else {
+            effectiveImagePath = doc.imagePath();
+        }
     }
     std::wstring storedPath;
-    if (!doc.isSampleCanvas()) {
+    if (!isSample) {
         storedPath = projectPath.empty()
-                         ? doc.imagePath()
-                         : FileUtil::relativePath(doc.imagePath(), FileUtil::directoryOf(projectPath));
+                         ? effectiveImagePath
+                         : FileUtil::relativePath(effectiveImagePath, FileUtil::directoryOf(projectPath));
     }
 
     JsonValue root = JsonValue::object();
     root.set("format", kFormat);
 
     JsonValue image = JsonValue::object();
-    image.set("sample", doc.isSampleCanvas());
+    image.set("sample", isSample);
     image.set("path", TextUtil::toUtf8(storedPath));
     image.set("width", doc.canvas().width);
     image.set("height", doc.canvas().height);

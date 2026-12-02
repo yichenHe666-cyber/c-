@@ -1,5 +1,11 @@
 #include "ImageResource.h"
 
+#include <objbase.h>
+#include <shellapi.h>
+
+#include <bit>
+#include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -7,6 +13,40 @@
 #include "TextUtil.h"
 
 using namespace Gdiplus;
+
+namespace {
+
+BYTE extractMaskedChannel(DWORD pixel, DWORD mask) {
+    if (mask == 0) {
+        return 0;
+    }
+    const unsigned shift = static_cast<unsigned>(std::countr_zero(mask));
+    const DWORD maxVal = mask >> shift;
+    const DWORD val = (pixel & mask) >> shift;
+    if (maxVal == 255u) {
+        return static_cast<BYTE>(val);
+    }
+    return static_cast<BYTE>((static_cast<uint64_t>(val) * 255u + maxVal / 2u) / maxVal);
+}
+
+class ComPtrStream {
+public:
+    explicit ComPtrStream(IStream* stream) : stream_(stream) {}
+    ~ComPtrStream() {
+        if (stream_ != nullptr) {
+            stream_->Release();
+        }
+    }
+    ComPtrStream(const ComPtrStream&) = delete;
+    ComPtrStream& operator=(const ComPtrStream&) = delete;
+
+    IStream* get() const { return stream_; }
+
+private:
+    IStream* stream_ = nullptr;
+};
+
+}  // namespace
 
 // RAII 封装系统剪贴板开关，防止提前返回或异常导致剪贴板未关闭。
 class ClipboardGuard {
@@ -54,22 +94,246 @@ void ImageResource::loadFromFile(const std::wstring& path) {
         throw std::runtime_error("无法读取图片（支持 PNG / JPG / BMP / GIF）");
     }
     bitmap_ = cloneBitmap(source.get(), "图片尺寸超出支持范围（边长 1~32767 像素）", "内存不足，无法打开该图片");
+    ++revision_;
+}
+
+void ImageResource::loadFromEncodedBytes(const void* data, size_t size) {
+    if (data == nullptr || size == 0) {
+        throw std::runtime_error("图片字节数据为空");
+    }
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, size);
+    if (mem == nullptr) {
+        throw std::runtime_error("内存不足，无法解析图片字节流");
+    }
+    void* dst = GlobalLock(mem);
+    if (dst == nullptr) {
+        GlobalFree(mem);
+        throw std::runtime_error("无法锁定内存流");
+    }
+    std::memcpy(dst, data, size);
+    GlobalUnlock(mem);
+
+    IStream* rawStream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(mem, TRUE, &rawStream)) || rawStream == nullptr) {
+        GlobalFree(mem);
+        throw std::runtime_error("无法创建内存图片流");
+    }
+    ComPtrStream stream(rawStream);
+    std::unique_ptr<Bitmap> source(Bitmap::FromStream(stream.get()));
+    if (!source || source->GetLastStatus() != Ok) {
+        throw std::runtime_error("无法解码内存图片数据");
+    }
+    bitmap_ = cloneBitmap(source.get(), "图片尺寸超出支持范围（边长 1~32767 像素）", "内存不足，无法打开该图片");
+    ++revision_;
+}
+
+void ImageResource::loadFromDibBytes(const void* data, size_t size) {
+    if (data == nullptr || size < sizeof(BITMAPINFOHEADER)) {
+        throw std::runtime_error("DIB 数据长度无效");
+    }
+    BITMAPINFOHEADER bih{};
+    std::memcpy(&bih, data, sizeof(bih));
+    if (bih.biSize < sizeof(BITMAPINFOHEADER) || bih.biSize > size) {
+        throw std::runtime_error("DIB 头信息无效");
+    }
+    if (bih.biWidth <= 0 || bih.biHeight == 0 || bih.biWidth > 32767 || std::abs(bih.biHeight) > 32767) {
+        throw std::runtime_error("DIB 图片尺寸超出支持范围");
+    }
+
+    const int width = bih.biWidth;
+    const int height = std::abs(bih.biHeight);
+    const bool topDown = bih.biHeight < 0;
+    const auto* bytes = static_cast<const BYTE*>(data);
+
+    if (bih.biBitCount == 32 && (bih.biCompression == BI_RGB || bih.biCompression == BI_BITFIELDS)) {
+        DWORD rMask = 0x00FF0000u;
+        DWORD gMask = 0x0000FF00u;
+        DWORD bMask = 0x000000FFu;
+        DWORD aMask = 0xFF000000u;
+        size_t maskBytes = 0;
+
+        if (bih.biCompression == BI_BITFIELDS) {
+            if (bih.biSize >= sizeof(BITMAPV4HEADER)) {
+                BITMAPV4HEADER v4{};
+                std::memcpy(&v4, data, sizeof(v4));
+                rMask = v4.bV4RedMask;
+                gMask = v4.bV4GreenMask;
+                bMask = v4.bV4BlueMask;
+                aMask = v4.bV4AlphaMask;
+            } else {
+                if (size < static_cast<size_t>(bih.biSize) + 12) {
+                    throw std::runtime_error("DIB 掩码数据不完整");
+                }
+                DWORD masks[3]{};
+                std::memcpy(masks, bytes + bih.biSize, sizeof(masks));
+                rMask = masks[0];
+                gMask = masks[1];
+                bMask = masks[2];
+                aMask = 0;
+                maskBytes = 12;
+            }
+        }
+
+        const size_t paletteBytes = static_cast<size_t>(bih.biClrUsed) * 4u;
+        const size_t pixelOffset = static_cast<size_t>(bih.biSize) + maskBytes + paletteBytes;
+        const size_t rowBytes = static_cast<size_t>(width) * 4u;
+        if (pixelOffset > size || (size - pixelOffset) / rowBytes < static_cast<size_t>(height)) {
+            throw std::runtime_error("DIB 像素数据不完整");
+        }
+
+        auto argb = std::make_unique<Bitmap>(width, height, PixelFormat32bppARGB);
+        if (argb->GetLastStatus() != Ok) {
+            throw std::runtime_error("内存不足，无法创建 DIB 位图");
+        }
+        BitmapData bd{};
+        const Rect lockRect(0, 0, width, height);
+        if (argb->LockBits(&lockRect, ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Ok) {
+            throw std::runtime_error("无法锁定目标位图缓冲区");
+        }
+
+        bool anyNonZeroAlpha = false;
+        const BYTE* srcBase = bytes + pixelOffset;
+        auto* dstBase = static_cast<BYTE*>(bd.Scan0);
+        for (int y = 0; y < height; ++y) {
+            const int srcY = topDown ? y : (height - 1 - y);
+            const BYTE* srcRow = srcBase + static_cast<size_t>(srcY) * rowBytes;
+            auto* dstRow = reinterpret_cast<DWORD*>(dstBase + static_cast<size_t>(y) * static_cast<size_t>(bd.Stride));
+            for (int x = 0; x < width; ++x) {
+                DWORD px = 0;
+                std::memcpy(&px, srcRow + static_cast<size_t>(x) * 4u, sizeof(px));
+                const BYTE r = extractMaskedChannel(px, rMask);
+                const BYTE g = extractMaskedChannel(px, gMask);
+                const BYTE b = extractMaskedChannel(px, bMask);
+                const BYTE a = (aMask != 0) ? extractMaskedChannel(px, aMask) : 0;
+                if (a != 0) {
+                    anyNonZeroAlpha = true;
+                }
+                dstRow[x] = (static_cast<DWORD>(a) << 24) | (static_cast<DWORD>(r) << 16) |
+                            (static_cast<DWORD>(g) << 8) | static_cast<DWORD>(b);
+            }
+        }
+        if (!anyNonZeroAlpha) {
+            for (int y = 0; y < height; ++y) {
+                auto* dstRow =
+                    reinterpret_cast<DWORD*>(dstBase + static_cast<size_t>(y) * static_cast<size_t>(bd.Stride));
+                for (int x = 0; x < width; ++x) {
+                    dstRow[x] |= 0xFF000000u;
+                }
+            }
+        }
+        argb->UnlockBits(&bd);
+        bitmap_ = cloneBitmap(argb.get(), "DIB 图片尺寸超出支持范围", "内存不足，无法粘贴该图片");
+        ++revision_;
+        return;
+    }
+
+    const size_t maskBytes =
+        (bih.biSize == sizeof(BITMAPINFOHEADER) && bih.biCompression == BI_BITFIELDS) ? 12u : 0u;
+    DWORD clrUsed = bih.biClrUsed;
+    if (clrUsed == 0 && bih.biBitCount <= 8) {
+        clrUsed = (1u << bih.biBitCount);
+    }
+    const size_t offBits = sizeof(BITMAPFILEHEADER) + static_cast<size_t>(bih.biSize) + maskBytes +
+                           static_cast<size_t>(clrUsed) * 4u;
+    const size_t totalSize = sizeof(BITMAPFILEHEADER) + size;
+    if (offBits > totalSize) {
+        throw std::runtime_error("DIB 调色板数据不完整");
+    }
+
+    BITMAPFILEHEADER bfh{};
+    bfh.bfType = 0x4D42;
+    bfh.bfSize = static_cast<DWORD>(totalSize);
+    bfh.bfOffBits = static_cast<DWORD>(offBits);
+
+    std::vector<BYTE> bmpBytes(totalSize);
+    std::memcpy(bmpBytes.data(), &bfh, sizeof(bfh));
+    std::memcpy(bmpBytes.data() + sizeof(bfh), data, size);
+    loadFromEncodedBytes(bmpBytes.data(), bmpBytes.size());
 }
 
 void ImageResource::loadFromClipboard(HWND owner) {
-    ClipboardGuard guard(owner);
-    if (!guard.isOpen()) {
-        throw std::runtime_error("无法打开系统剪贴板");
+    std::wstring droppedFile;
+    {
+        ClipboardGuard guard(owner);
+        if (!guard.isOpen()) {
+            throw std::runtime_error("无法打开系统剪贴板");
+        }
+
+        const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
+        const auto tryGlobalFormat = [&](UINT fmt, auto fn) -> bool {
+            if (fmt == 0 || !IsClipboardFormatAvailable(fmt)) {
+                return false;
+            }
+            HANDLE hMem = GetClipboardData(fmt);
+            if (hMem == nullptr) {
+                return false;
+            }
+            const SIZE_T bytes = GlobalSize(hMem);
+            const void* ptr = GlobalLock(hMem);
+            if (ptr == nullptr || bytes == 0) {
+                if (ptr != nullptr) {
+                    GlobalUnlock(hMem);
+                }
+                return false;
+            }
+            bool ok = false;
+            try {
+                fn(ptr, static_cast<size_t>(bytes));
+                ok = true;
+            } catch (...) {
+                ok = false;
+            }
+            GlobalUnlock(hMem);
+            return ok;
+        };
+
+        if (tryGlobalFormat(pngFmt, [&](const void* p, size_t n) { loadFromEncodedBytes(p, n); })) {
+            return;
+        }
+        if (tryGlobalFormat(CF_DIBV5, [&](const void* p, size_t n) { loadFromDibBytes(p, n); })) {
+            return;
+        }
+        if (tryGlobalFormat(CF_DIB, [&](const void* p, size_t n) { loadFromDibBytes(p, n); })) {
+            return;
+        }
+
+        if (IsClipboardFormatAvailable(CF_HDROP)) {
+            if (HANDLE hDrop = GetClipboardData(CF_HDROP)) {
+                auto drop = static_cast<HDROP>(hDrop);
+                const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+                for (UINT i = 0; i < count; ++i) {
+                    const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                    if (len == 0) {
+                        continue;
+                    }
+                    std::wstring candidate(len, L'\0');
+                    DragQueryFileW(drop, i, candidate.data(), len + 1);
+                    const std::wstring ext = FileUtil::extensionOf(candidate);
+                    if (ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp" || ext == L".gif" ||
+                        ext == L".tif" || ext == L".tiff") {
+                        droppedFile = std::move(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (droppedFile.empty()) {
+            HANDLE hBmp = GetClipboardData(CF_BITMAP);
+            if (hBmp == nullptr) {
+                throw std::runtime_error("剪贴板中没有图片");
+            }
+            std::unique_ptr<Bitmap> source(Bitmap::FromHBITMAP(static_cast<HBITMAP>(hBmp), nullptr));
+            if (!source || source->GetLastStatus() != Ok) {
+                throw std::runtime_error("无法解析剪贴板图片");
+            }
+            bitmap_ = cloneBitmap(source.get(), "剪贴板图片尺寸超出支持范围", "内存不足，无法粘贴该图片");
+            ++revision_;
+            return;
+        }
     }
-    HANDLE hBmp = GetClipboardData(CF_BITMAP);
-    if (hBmp == nullptr) {
-        throw std::runtime_error("剪贴板中没有图片");
-    }
-    std::unique_ptr<Bitmap> source(Bitmap::FromHBITMAP(static_cast<HBITMAP>(hBmp), nullptr));
-    if (!source || source->GetLastStatus() != Ok) {
-        throw std::runtime_error("无法解析剪贴板图片");
-    }
-    bitmap_ = cloneBitmap(source.get(), "剪贴板图片尺寸超出支持范围", "内存不足，无法粘贴该图片");
+
+    loadFromFile(droppedFile);
 }
 
 void ImageResource::createSample(SizeI size) {
@@ -140,6 +404,7 @@ void ImageResource::createSample(SizeI size) {
         g.DrawString(L"购买", -1, &bodyFont, PointF(x + cardW - 64, y + 192), &white);
     }
     bitmap_ = std::move(bmp);
+    ++revision_;
 }
 
 bool ImageResource::findEncoder(const wchar_t* mimeType, CLSID& out) {

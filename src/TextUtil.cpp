@@ -187,6 +187,19 @@ std::wstring FileUtil::tempDirectory() {
     return ec ? std::wstring() : tmp.wstring();
 }
 
+std::wstring FileUtil::localAppDataDir() {
+    const DWORD needed = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    if (needed > 1) {
+        std::wstring buf(needed, L'\0');
+        const DWORD copied = GetEnvironmentVariableW(L"LOCALAPPDATA", buf.data(), needed);
+        if (copied > 0 && copied < needed) {
+            buf.resize(copied);
+            return buf;
+        }
+    }
+    return tempDirectory();
+}
+
 bool FileUtil::exists(const std::wstring& path) {
     return !path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }

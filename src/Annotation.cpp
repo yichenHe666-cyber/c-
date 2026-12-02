@@ -82,15 +82,15 @@ double Annotation::round2(double v) {
     return std::max(0.01, std::round(v * 100.0) / 100.0);
 }
 
-void Annotation::paintBadge(Graphics& g, PointF at, Color color) const {
-    const REAL r = 11.0f;
+void Annotation::paintBadge(Graphics& g, PointF at, Color color, float dpiScale) const {
+    const REAL r = 11.0f * dpiScale;
     SolidBrush fill(color);
-    Pen ring(Color(255, 255, 255, 255), 2.0f);
+    Pen ring(Color(255, 255, 255, 255), 2.0f * dpiScale);
     g.FillEllipse(&fill, at.X - r, at.Y - r, r * 2, r * 2);
     g.DrawEllipse(&ring, at.X - r, at.Y - r, r * 2, r * 2);
 
     FontFamily family(L"Segoe UI");
-    Font font(&family, 10.0f, FontStyleBold, UnitPoint);
+    Font font(&family, 13.0f * dpiScale, FontStyleBold, UnitPixel);
     SolidBrush textBrush(Color(255, 255, 255, 255));
     StringFormat format;
     format.SetAlignment(StringAlignmentCenter);
@@ -154,11 +154,13 @@ void PointAnnotation::translate(int dx, int dy, SizeI canvas) {
 
 void PointAnnotation::paint(const PaintContext& ctx) const {
     const PointF c = ctx.view.toScreen(pos_);
+    const REAL s = ctx.dpiScale;
     if (ctx.selected) {
-        Pen halo(Color(255, 255, 196, 0), 4.0f);
-        ctx.g.DrawEllipse(&halo, c.X - 16, c.Y - 16, 32.0f, 32.0f);
+        Pen halo(Color(255, 255, 196, 0), 4.0f * s);
+        const REAL haloR = 16.0f * s;
+        ctx.g.DrawEllipse(&halo, c.X - haloR, c.Y - haloR, haloR * 2.0f, haloR * 2.0f);
     }
-    paintBadge(ctx.g, c, Color(235, 220, 38, 38));
+    paintBadge(ctx.g, c, Color(235, 220, 38, 38), s);
 }
 
 void PointAnnotation::validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const {
@@ -293,17 +295,18 @@ void RegionAnnotation::paintHole(const PaintContext& ctx) const {
 void RegionAnnotation::paint(const PaintContext& ctx) const {
     const RectF dst = ctx.view.toScreen(target_);
     const Color accent = isMoved() ? Color(255, 234, 120, 20) : Color(255, 37, 99, 235);
+    const REAL s = ctx.dpiScale;
 
     if (isMoved()) {
         if (ctx.image != nullptr) {
             ctx.g.DrawImage(ctx.image, dst, static_cast<REAL>(source_.x1), static_cast<REAL>(source_.y1),
                             static_cast<REAL>(source_.width()), static_cast<REAL>(source_.height()), UnitPixel);
         }
-        Pen dashed(Color(200, 90, 90, 90), 1.5f);
+        Pen dashed(Color(200, 90, 90, 90), 1.5f * s);
         dashed.SetDashStyle(DashStyleDash);
         ctx.g.DrawRectangle(&dashed, ctx.view.toScreen(source_));
 
-        Pen arrow(Color(220, 234, 120, 20), 2.0f);
+        Pen arrow(Color(220, 234, 120, 20), 2.0f * s);
         AdjustableArrowCap cap(5.0f, 5.0f, TRUE);
         arrow.SetCustomEndCap(&cap);
         ctx.g.DrawLine(&arrow, ctx.view.toScreen(source_.center()), ctx.view.toScreen(target_.center()));
@@ -312,20 +315,22 @@ void RegionAnnotation::paint(const PaintContext& ctx) const {
         ctx.g.FillRectangle(&tint, dst);
     }
 
-    Pen border(accent, ctx.selected ? 3.0f : 2.0f);
+    Pen border(accent, (ctx.selected ? 3.0f : 2.0f) * s);
     ctx.g.DrawRectangle(&border, dst);
 
     if (ctx.selected) {
         SolidBrush handleFill(Color(255, 255, 255, 255));
-        Pen handlePen(accent, 1.5f);
+        Pen handlePen(accent, 1.5f * s);
+        const REAL hs = 4.0f * s;
+        const REAL hSize = 8.0f * s;
         const PointF corners[4] = {PointF(dst.X, dst.Y), PointF(dst.X + dst.Width, dst.Y),
                                    PointF(dst.X + dst.Width, dst.Y + dst.Height), PointF(dst.X, dst.Y + dst.Height)};
         for (int i = 0; i < 4; ++i) {
-            ctx.g.FillRectangle(&handleFill, corners[i].X - 4, corners[i].Y - 4, 8.0f, 8.0f);
-            ctx.g.DrawRectangle(&handlePen, corners[i].X - 4, corners[i].Y - 4, 8.0f, 8.0f);
+            ctx.g.FillRectangle(&handleFill, corners[i].X - hs, corners[i].Y - hs, hSize, hSize);
+            ctx.g.DrawRectangle(&handlePen, corners[i].X - hs, corners[i].Y - hs, hSize, hSize);
         }
     }
-    paintBadge(ctx.g, PointF(dst.X, dst.Y), accent);
+    paintBadge(ctx.g, PointF(dst.X, dst.Y), accent, s);
 }
 
 void RegionAnnotation::validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const {

@@ -9,6 +9,7 @@ set(CORE_SOURCES
     src/Annotation.cpp
     src/AnnotationDocument.cpp
     src/AnnotationStatistics.cpp
+    src/AppState.cpp
     src/BlockDetector.cpp
     src/Commands.cpp
     src/FeedbackValidator.cpp
@@ -39,6 +40,7 @@ target_link_libraries(EditHereLite PRIVATE
     comdlg32
     comctl32
     shell32
+    ole32
 )
 
 if (MINGW)
@@ -55,7 +57,7 @@ add_executable(core_test
     ${CORE_SOURCES}
 )
 target_compile_definitions(core_test PRIVATE UNICODE _UNICODE NOMINMAX)
-target_link_libraries(core_test PRIVATE gdiplus gdi32 user32)
+target_link_libraries(core_test PRIVATE gdiplus gdi32 user32 shell32 ole32)
 add_test(NAME core_test COMMAND core_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(gui_soak_test
@@ -71,5 +73,6 @@ target_link_libraries(gui_soak_test PRIVATE
     comdlg32
     comctl32
     shell32
+    ole32
 )
 add_test(NAME gui_soak_test COMMAND gui_soak_test WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

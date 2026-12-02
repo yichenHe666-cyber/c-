@@ -33,6 +33,7 @@ public:
     static std::wstring resolveRelativePath(const std::wstring& storedPath, const std::wstring& baseDir);
     static bool isSameDirectory(const std::wstring& dirA, const std::wstring& dirB);
     static std::wstring tempDirectory();
+    static std::wstring localAppDataDir();
     static bool exists(const std::wstring& path);
 
     // 以二进制方式读写整个文件（内容为 UTF-8 字节），失败时抛出 std::runtime_error。

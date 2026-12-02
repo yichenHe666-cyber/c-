@@ -12,6 +12,7 @@
 #include "../src/FeedbackValidator.h"
 #include "../src/MainWindow.h"
 #include "../src/Serialization.h"
+#include "../src/Win32Helper.h"
 
 namespace {
 
@@ -33,7 +34,7 @@ void simulateMouseDrag(HWND canvasHwnd, int x1, int y1, int x2, int y2) {
 }  // namespace
 
 int main() {
-    SetProcessDPIAware();
+    DpiHelper::enablePerMonitorDpiAwareness();
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
 

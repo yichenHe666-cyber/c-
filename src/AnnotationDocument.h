@@ -65,11 +65,13 @@ public:
     Annotation* hitTest(PointI p, int tolerance) const;
 
     // 按固定层级绘制全部批注：空洞 -> 框批注 -> 点批注 -> 选中项高亮。
-    void render(Gdiplus::Graphics& g, const ViewTransform& view, Gdiplus::Bitmap* image, int selectedId = -1) const;
+    void render(Gdiplus::Graphics& g, const ViewTransform& view, Gdiplus::Bitmap* image, int selectedId = -1,
+                float dpiScale = 1.0f) const;
 
     // 修改通知与“未保存”标记
     void notifyChanged();
     bool isDirty() const { return dirty_; }
+    void markDirty() { dirty_ = true; }
     void markClean() { dirty_ = false; }
     void setObserver(DocumentObserver* observer) { observer_ = observer; }
 

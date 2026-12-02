@@ -20,3 +20,11 @@ public:
     static std::wstring saveFile(HWND owner, const wchar_t* title, const wchar_t* filter,
                                  const wchar_t* defaultExt, const std::wstring& suggestedName);
 };
+
+class DpiHelper {
+public:
+    static void enablePerMonitorDpiAwareness();
+    static UINT windowDpi(HWND hwnd);
+    static int scale(int px, UINT dpi);
+    static float scaleFactor(UINT dpi);
+};

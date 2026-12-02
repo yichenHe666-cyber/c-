@@ -7,6 +7,7 @@
 #include <string>
 
 #include "TextUtil.h"
+#include "Win32Helper.h"
 
 class GdiplusSession {
 public:
@@ -51,7 +52,7 @@ private:
 class Application {
 public:
     int run(HINSTANCE instance, int cmdShow) {
-        SetProcessDPIAware();
+        DpiHelper::enablePerMonitorDpiAwareness();
 
         INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES};
         InitCommonControlsEx(&icc);
@@ -67,7 +68,13 @@ public:
             return 1;
         }
 
-        openStartupFile();
+        mainWindow_.enableSessionPersistence(FileUtil::joinPath(FileUtil::localAppDataDir(), L"EditHereLite"));
+        CommandLineArgs args;
+        if (args.count() >= 2) {
+            openStartupFile(args.at(1));
+        } else {
+            mainWindow_.promptRecoveryIfAvailable();
+        }
 
         MSG msg{};
         const HACCEL accel = mainWindow_.acceleratorTable();
@@ -87,13 +94,12 @@ public:
     }
 
 private:
-    void openStartupFile() {
-        CommandLineArgs args;
-        if (args.count() < 2) {
+    void openStartupFile(const wchar_t* path) {
+        if (path == nullptr || path[0] == L'\0') {
             return;
         }
         try {
-            mainWindow_.openFileByPath(args.at(1));
+            mainWindow_.openFileByPath(path);
         } catch (const std::exception& e) {
             const std::wstring msg = L"无法打开启动参数指定的文件：\r\n" + TextUtil::toWide(e.what());
             MessageBoxW(mainWindow_.hwnd(), msg.c_str(), L"EditHere Lite", MB_OK | MB_ICONWARNING);

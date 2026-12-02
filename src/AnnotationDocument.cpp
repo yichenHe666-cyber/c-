@@ -120,8 +120,8 @@ Annotation* AnnotationDocument::hitTest(PointI p, int tolerance) const {
 }
 
 void AnnotationDocument::render(Gdiplus::Graphics& g, const ViewTransform& view, Gdiplus::Bitmap* image,
-                                int selectedId) const {
-    const PaintContext normalCtx{g, view, image, false};
+                                int selectedId, float dpiScale) const {
+    const PaintContext normalCtx{g, view, image, false, dpiScale};
 
     // 第一遍：大爆炸留下的空洞
     for (size_t i = 0; i < items_.size(); ++i) {
@@ -143,7 +143,7 @@ void AnnotationDocument::render(Gdiplus::Graphics& g, const ViewTransform& view,
     }
     // 第四遍：选中项最后绘制
     if (const Annotation* sel = findById(selectedId)) {
-        const PaintContext selectedCtx{g, view, image, true};
+        const PaintContext selectedCtx{g, view, image, true, dpiScale};
         sel->paint(selectedCtx);
     }
 }

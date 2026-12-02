@@ -13,7 +13,15 @@
 #include "TextUtil.h"
 #include "Win32Helper.h"
 
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+
 MainWindow::MainWindow() : canvas_(doc_, history_, image_) {}
+
+int MainWindow::dp(int px) const {
+    return DpiHelper::scale(px, dpi_);
+}
 
 MainWindow::~MainWindow() {
     if (accel_ != nullptr) {
@@ -39,10 +47,13 @@ bool MainWindow::createMain(HINSTANCE instance, int cmdShow) {
     }
     createMenus();
 
+    const UINT initDpi = DpiHelper::windowDpi(nullptr);
     const int screenW = GetSystemMetrics(SM_CXSCREEN);
     const int screenH = GetSystemMetrics(SM_CYSCREEN);
-    const int initW = std::min(1360, std::max(980, screenW - 80));
-    const int initH = std::min(860, std::max(640, screenH - 80));
+    const int initW = std::min(DpiHelper::scale(1360, initDpi),
+                               std::max(DpiHelper::scale(980, initDpi), screenW - DpiHelper::scale(80, initDpi)));
+    const int initH = std::min(DpiHelper::scale(860, initDpi),
+                               std::max(DpiHelper::scale(640, initDpi), screenH - DpiHelper::scale(80, initDpi)));
     const int initX = std::max(0, (screenW - initW) / 2);
     const int initY = std::max(0, (screenH - initH) / 2);
 
@@ -89,6 +100,9 @@ void MainWindow::createMenus() {
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_NEW_SAMPLE, L"新建示例画布(&N)\tCtrl+N");
     AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_OPEN_PROJECT, L"打开项目(.ehproj)...\tCtrl+Shift+O");
+    recentMenu_ = CreatePopupMenu();
+    AppendMenuW(fileMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(recentMenu_), L"最近打开(&R)");
+    rebuildRecentMenu();
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_SAVE_PROJECT, L"保存项目(&S)\tCtrl+S");
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_SAVE_PROJECT_AS, L"项目另存为(&A)...");
     AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
@@ -147,11 +161,48 @@ HWND MainWindow::createButton(const wchar_t* text, WORD id) {
     return h;
 }
 
+void MainWindow::recreateFonts() {
+    const int fontH = -dp(14);
+    HFONT newUi = CreateFontW(fontH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                              L"Microsoft YaHei UI");
+    HFONT newBold = CreateFontW(fontH, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                                L"Microsoft YaHei UI");
+    const HWND regularControls[] = {
+        btnToolSelect_, btnToolPoint_, btnToolRegion_, btnToolSmart_, btnToolExplode_,
+        btnFit_,        btnZoomIn_,    btnZoomOut_,    btnUndo_,      btnRedo_,
+        btnAddGlobal_,  btnDelete_,    btnResetMove_,  btnClear_,     listBox_,
+        lblDetail_,     commentEdit_,  btnSaveComment_, btnValidate_, btnStats_,
+        btnCopyJson_,   btnExportJson_, btnSaveProj_,   statusBar_,
+    };
+    const HWND boldControls[] = {lblTools_, lblList_, lblComment_};
+    if (newUi != nullptr) {
+        for (HWND ctrl : regularControls) {
+            if (ctrl != nullptr) {
+                SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(newUi), TRUE);
+            }
+        }
+        if (uiFont_ != nullptr) {
+            DeleteObject(uiFont_);
+        }
+        uiFont_ = newUi;
+    }
+    if (newBold != nullptr) {
+        for (HWND ctrl : boldControls) {
+            if (ctrl != nullptr) {
+                SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(newBold), TRUE);
+            }
+        }
+        if (boldFont_ != nullptr) {
+            DeleteObject(boldFont_);
+        }
+        boldFont_ = newBold;
+    }
+}
+
 void MainWindow::createControls(HINSTANCE instance) {
-    uiFont_ = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                          CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
-    boldFont_ = CreateFontW(-14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    recreateFonts();
 
     canvas_.createChild(instance, hwnd());
     canvas_.setListener(this);
@@ -230,44 +281,48 @@ void MainWindow::layoutControls(int width, int height) {
     GetWindowRect(statusBar_, &sbRect);
     const int sbH = sbRect.bottom - sbRect.top;
 
-    const int parts[3] = {std::max(260, width - 360), std::max(360, width - 110), -1};
+    const int parts[3] = {std::max(dp(260), width - dp(360)), std::max(dp(360), width - dp(110)), -1};
     SendMessageW(statusBar_, SB_SETPARTS, 3, reinterpret_cast<LPARAM>(parts));
 
-    const int workH = std::max(200, height - sbH);
-    const int panelW = std::min(kPanelWidth, std::max(260, width / 3));
-    const int canvasW = std::max(100, width - panelW);
+    const int margin = dp(kMargin);
+    const int workH = std::max(dp(200), height - sbH);
+    const int panelW = std::min(dp(kPanelWidth), std::max(dp(260), width / 3));
+    const int canvasW = std::max(dp(100), width - panelW);
     MoveWindow(canvas_.hwnd(), 0, 0, canvasW, workH, TRUE);
 
-    const int px = canvasW + kMargin;
-    const int pw = std::max(120, panelW - kMargin * 2);
-    const int gap = 6;
-    const int btnH = 28;
-    const int lblH = 20;
-    int y = kMargin;
+    const int px = canvasW + margin;
+    const int pw = std::max(dp(120), panelW - margin * 2);
+    const int gap = dp(6);
+    const int smallGap = dp(4);
+    const int btnH = dp(28);
+    const int lblH = dp(20);
+    const int detailH = dp(38);
+    const int commentH = dp(104);
+    int y = margin;
 
     MoveWindow(lblTools_, px, y, pw, lblH, TRUE);
-    y += lblH + 4;
+    y += lblH + smallGap;
     layoutRow({btnToolSelect_, btnToolPoint_, btnToolRegion_}, px, y, pw, btnH, gap);
     layoutRow({btnToolSmart_, btnToolExplode_}, px, y, pw, btnH, gap);
     layoutRow({btnFit_, btnZoomIn_, btnZoomOut_, btnUndo_, btnRedo_}, px, y, pw, btnH, gap);
     layoutRow({btnAddGlobal_, btnDelete_, btnResetMove_, btnClear_}, px, y, pw, btnH, gap);
 
     // 底部区域从下往上计算，中间弹性空间全部给批注列表。
-    const int bottomFixed = (btnH + gap) * 2 + 104 + gap + lblH + 4 + 38 + gap;
-    const int listY = y + lblH + 4;
-    const int listH = std::max(90, workH - kMargin - bottomFixed - listY);
+    const int bottomFixed = (btnH + gap) * 2 + commentH + gap + lblH + smallGap + detailH + gap;
+    const int listY = y + lblH + smallGap;
+    const int listH = std::max(dp(90), workH - margin - bottomFixed - listY);
 
     MoveWindow(lblList_, px, y, pw, lblH, TRUE);
     MoveWindow(listBox_, px, listY, pw, listH, TRUE);
     y = listY + listH + gap;
 
-    MoveWindow(lblDetail_, px, y, pw, 38, TRUE);
-    y += 38 + gap;
+    MoveWindow(lblDetail_, px, y, pw, detailH, TRUE);
+    y += detailH + gap;
 
     MoveWindow(lblComment_, px, y, pw, lblH, TRUE);
-    y += lblH + 4;
-    MoveWindow(commentEdit_, px, y, pw, 104, TRUE);
-    y += 104 + gap;
+    y += lblH + smallGap;
+    MoveWindow(commentEdit_, px, y, pw, commentH, TRUE);
+    y += commentH + gap;
 
     layoutRow({btnSaveComment_, btnValidate_, btnStats_}, px, y, pw, btnH, gap);
     layoutRow({btnCopyJson_, btnExportJson_, btnSaveProj_}, px, y, pw, btnH, gap);
@@ -276,6 +331,7 @@ void MainWindow::layoutControls(int width, int height) {
 // ------------------------------------------------------------------ 观察者接口
 
 void MainWindow::onDocumentChanged() {
+    ++docChangeSeq_;
     syncUiFromDocument();
 }
 
@@ -483,6 +539,8 @@ void MainWindow::resetWorkspace(SizeI size, const std::wstring& imagePath, Canva
     history_.clear();
     canvas_.clearSmartBlockCache();
     doc_.reset(size, imagePath, source);
+    clearAutoSave();
+    lastAutoSavedSeq_ = docChangeSeq_;
     canvas_.fitToWindow();
     setStatus(statusMsg);
 }
@@ -503,6 +561,7 @@ void MainWindow::openImageFile(const std::wstring& path) {
     }
     image_.loadFromFile(path);
     resetWorkspace(image_.size(), path, CanvasSource::File, L"已打开图片：" + FileUtil::fileName(path));
+    recordRecentFile(path);
 }
 
 void MainWindow::openProjectFile(const std::wstring& path) {
@@ -522,8 +581,11 @@ void MainWindow::openProjectFile(const std::wstring& path) {
     history_.clear();
     canvas_.clearSmartBlockCache();
     ser.apply(loaded, doc_);
+    clearAutoSave();
+    lastAutoSavedSeq_ = docChangeSeq_;
     canvas_.fitToWindow();
     setStatus(L"已打开项目：" + FileUtil::fileName(path));
+    recordRecentFile(path);
 }
 
 void MainWindow::openFileByPath(const std::wstring& path) {
@@ -540,6 +602,9 @@ bool MainWindow::saveProjectToPath(const std::wstring& path) {
     ProjectSerializer().saveToFile(doc_, image_, path);
     projectPath_ = path;
     doc_.markClean();
+    clearAutoSave();
+    lastAutoSavedSeq_ = docChangeSeq_;
+    recordRecentFile(path);
     updateTitleAndStatus();
     if (wasClipboard) {
         setStatus(L"项目已保存：" + FileUtil::fileName(path) + L"（已保存配套图片 " +
@@ -548,6 +613,121 @@ bool MainWindow::saveProjectToPath(const std::wstring& path) {
         setStatus(L"项目已保存：" + FileUtil::fileName(path));
     }
     return true;
+}
+
+void MainWindow::enableSessionPersistence(const std::wstring& appDataDir) {
+    recentFiles_ = std::make_unique<RecentFiles>(appDataDir);
+    recentFiles_->load();
+    rebuildRecentMenu();
+    autoSave_ = std::make_unique<AutoSaveStore>(appDataDir);
+    SetTimer(hwnd(), kAutoSaveTimerId, kAutoSaveIntervalMs, nullptr);
+}
+
+bool MainWindow::promptRecoveryIfAvailable() {
+    if (!autoSave_ || !autoSave_->hasRecovery()) {
+        return false;
+    }
+    const int res = MessageBoxW(hwnd(), L"检测到上次未正常退出的自动恢复备份，是否恢复上次的批注？",
+                                L"恢复未保存的批注", MB_YESNO | MB_ICONQUESTION);
+    if (res != IDYES) {
+        autoSave_->clear();
+        return false;
+    }
+    try {
+        AutoSaveStore::RecoveryData rec = autoSave_->loadRecovery();
+        if (rec.project.isSample) {
+            image_.createSample(rec.project.canvas);
+        } else {
+            image_.loadFromFile(rec.project.imagePath);
+        }
+        history_.clear();
+        canvas_.clearSmartBlockCache();
+        if (rec.wasClipboard) {
+            doc_.reset(rec.project.canvas, L"", CanvasSource::Clipboard);
+            for (size_t i = 0; i < rec.project.annotations.size(); ++i) {
+                doc_.insert(doc_.count(), std::move(rec.project.annotations[i]));
+            }
+            doc_.setNextId(rec.project.nextId);
+        } else {
+            ProjectSerializer().apply(rec.project, doc_);
+        }
+        doc_.markDirty();
+        projectPath_ = rec.originalProjectPath;
+        autoSave_->clear();
+        lastAutoSavedSeq_ = docChangeSeq_;
+        canvas_.fitToWindow();
+        syncUiFromDocument();
+        setStatus(L"已从自动保存备份恢复批注");
+        return true;
+    } catch (const std::exception& e) {
+        autoSave_->clear();
+        showError(L"恢复失败", L"无法加载自动保存备份：\r\n" + TextUtil::toWide(e.what()));
+        return false;
+    }
+}
+
+void MainWindow::rebuildRecentMenu() {
+    if (recentMenu_ == nullptr) {
+        return;
+    }
+    while (GetMenuItemCount(recentMenu_) > 0) {
+        DeleteMenu(recentMenu_, 0, MF_BYPOSITION);
+    }
+    if (!recentFiles_ || recentFiles_->items().empty()) {
+        AppendMenuW(recentMenu_, MF_STRING | MF_GRAYED, 0, L"（无最近文件）");
+        return;
+    }
+    const auto& items = recentFiles_->items();
+    for (size_t i = 0; i < items.size() && i < RecentFiles::kMaxEntries; ++i) {
+        const std::wstring label =
+            L"&" + std::to_wstring(i + 1) + L" " + FileUtil::fileName(items[i]) + L"  (" + items[i] + L")";
+        AppendMenuW(recentMenu_, MF_STRING, static_cast<UINT_PTR>(ID_FILE_RECENT_BASE + i), label.c_str());
+    }
+    AppendMenuW(recentMenu_, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(recentMenu_, MF_STRING, ID_FILE_RECENT_CLEAR, L"清空最近记录(&C)");
+}
+
+void MainWindow::recordRecentFile(const std::wstring& path) {
+    if (!recentFiles_ || path.empty()) {
+        return;
+    }
+    recentFiles_->add(path);
+    rebuildRecentMenu();
+}
+
+void MainWindow::clearAutoSave() {
+    if (autoSave_) {
+        autoSave_->clear();
+    }
+}
+
+void MainWindow::performAutoSave() {
+    if (!autoSave_ || !doc_.hasCanvas() || !doc_.isDirty() || doc_.empty() ||
+        docChangeSeq_ == lastAutoSavedSeq_) {
+        return;
+    }
+    try {
+        autoSave_->saveSnapshot(doc_, image_, projectPath_);
+        lastAutoSavedSeq_ = docChangeSeq_;
+    } catch (...) {
+    }
+}
+
+void MainWindow::onDpiChanged(UINT newDpi, const RECT* suggestedRect) {
+    if (newDpi == 0) {
+        return;
+    }
+    dpi_ = newDpi;
+    recreateFonts();
+    canvas_.setDpi(dpi_);
+    if (suggestedRect != nullptr) {
+        SetWindowPos(hwnd(), nullptr, suggestedRect->left, suggestedRect->top,
+                     suggestedRect->right - suggestedRect->left, suggestedRect->bottom - suggestedRect->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    RECT rc{};
+    GetClientRect(hwnd(), &rc);
+    layoutControls(rc.right, rc.bottom);
 }
 
 bool MainWindow::confirmDiscardChanges() {
@@ -837,6 +1017,30 @@ void MainWindow::onCommand(WORD id, WORD notifyCode) {
         commitCommentEdit();
         return;
     }
+    if (id >= ID_FILE_RECENT_BASE && id < ID_FILE_RECENT_BASE + static_cast<WORD>(RecentFiles::kMaxEntries)) {
+        if (recentFiles_) {
+            const size_t idx = static_cast<size_t>(id - ID_FILE_RECENT_BASE);
+            if (idx < recentFiles_->items().size()) {
+                const std::wstring target = recentFiles_->items()[idx];
+                if (!FileUtil::exists(target)) {
+                    MessageBoxW(hwnd(), (L"找不到文件，已从最近列表移除：\r\n" + target).c_str(), L"最近打开",
+                                MB_OK | MB_ICONWARNING);
+                    recentFiles_->remove(target);
+                    rebuildRecentMenu();
+                } else {
+                    openFileByPath(target);
+                }
+            }
+        }
+        return;
+    }
+    if (id == ID_FILE_RECENT_CLEAR) {
+        if (recentFiles_) {
+            recentFiles_->clear();
+            rebuildRecentMenu();
+        }
+        return;
+    }
 
     switch (id) {
         case ID_FILE_OPEN_IMAGE: cmdOpenImage(); break;
@@ -912,6 +1116,7 @@ void MainWindow::onDropFiles(HDROP drop) {
 LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE:
+            dpi_ = DpiHelper::windowDpi(hwnd());
             createControls(instance_);
             DragAcceptFiles(hwnd(), TRUE);
             return 0;
@@ -924,10 +1129,18 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             return 0;
+        case WM_DPICHANGED:
+            onDpiChanged(HIWORD(wParam), reinterpret_cast<const RECT*>(lParam));
+            return 0;
+        case WM_TIMER:
+            if (wParam == kAutoSaveTimerId) {
+                performAutoSave();
+            }
+            return 0;
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = 760;
-            mmi->ptMinTrackSize.y = 520;
+            mmi->ptMinTrackSize.x = dp(760);
+            mmi->ptMinTrackSize.y = dp(520);
             return 0;
         }
         case WM_COMMAND: onCommand(LOWORD(wParam), HIWORD(wParam)); return 0;
@@ -939,10 +1152,14 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_CLOSE:
             if (confirmDiscardChanges()) {
+                clearAutoSave();
                 DestroyWindow(hwnd());
             }
             return 0;
-        case WM_DESTROY: PostQuitMessage(0); return 0;
+        case WM_DESTROY:
+            KillTimer(hwnd(), kAutoSaveTimerId);
+            PostQuitMessage(0);
+            return 0;
         default: break;
     }
     return Window::handleMessage(msg, wParam, lParam);

@@ -134,3 +134,52 @@ std::wstring FileDialog::saveFile(HWND owner, const wchar_t* title, const wchar_
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     return GetSaveFileNameW(&ofn) ? std::wstring(path) : std::wstring();
 }
+
+void DpiHelper::enablePerMonitorDpiAwareness() {
+    using SetDpiCtxFn = BOOL(WINAPI*)(HANDLE);
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 != nullptr) {
+        auto setCtx = reinterpret_cast<SetDpiCtxFn>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
+        if (setCtx != nullptr) {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4, PER_MONITOR_AWARE = -3
+            if (setCtx(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4))) ||
+                setCtx(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-3)))) {
+                return;
+            }
+        }
+    }
+    SetProcessDPIAware();
+}
+
+UINT DpiHelper::windowDpi(HWND hwnd) {
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 != nullptr && hwnd != nullptr) {
+        auto getDpi = reinterpret_cast<GetDpiForWindowFn>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "GetDpiForWindow")));
+        if (getDpi != nullptr) {
+            const UINT dpi = getDpi(hwnd);
+            if (dpi > 0) {
+                return dpi;
+            }
+        }
+    }
+    HDC hdc = GetDC(hwnd);
+    if (hdc != nullptr) {
+        const int dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+        ReleaseDC(hwnd, hdc);
+        if (dpi > 0) {
+            return static_cast<UINT>(dpi);
+        }
+    }
+    return 96;
+}
+
+int DpiHelper::scale(int px, UINT dpi) {
+    return MulDiv(px, static_cast<int>(dpi), 96);
+}
+
+float DpiHelper::scaleFactor(UINT dpi) {
+    return static_cast<float>(dpi) / 96.0f;
+}
