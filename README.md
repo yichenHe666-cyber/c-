@@ -1,4 +1,4 @@
-# EditHere Lite (C++ 原生图形版)
+# EditHere Lite 
 
 使用纯 **C++20 + Win32 API + GDI+** 自主实现的图片批注与界面布局反馈桌面程序（无第三方库依赖），支持加载图片、剪贴板粘贴、示例商城画布、点批注、框批注、像素级智能选块、大爆炸布局移动与缩放、撤销/重做、规则校验、统计分析，以及导出兼容 EditHere `feedback-minimal-4` 协议的 JSON 与 `.ehproj` 项目文件。
 
