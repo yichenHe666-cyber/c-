@@ -101,9 +101,9 @@ private:
     void nudgeSelected(int dx, int dy);
     void reportPosition(int x, int y);
     void ensureSmartBlocks();
+    void resetSmartHoverState();
     int tolerance() const;
     PointI clientCenter() const;
-    static double clampDouble(double value, double minVal, double maxVal);
 
     AnnotationDocument& doc_;
     CommandHistory& history_;

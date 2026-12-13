@@ -9,25 +9,10 @@
 
 namespace {
 
-class ClipboardLock {
-public:
-    explicit ClipboardLock(HWND owner) : opened_(OpenClipboard(owner) != FALSE) {}
-    ~ClipboardLock() {
-        if (opened_) {
-            CloseClipboard();
-        }
+bool setClipboardBytes(UINT format, const void* data, size_t bytes) {
+    if (format == 0 || data == nullptr || bytes == 0) {
+        return false;
     }
-    ClipboardLock(const ClipboardLock&) = delete;
-    ClipboardLock& operator=(const ClipboardLock&) = delete;
-
-    bool isOpen() const { return opened_; }
-
-private:
-    bool opened_ = false;
-};
-
-bool setClipboardUnicodeText(const std::wstring& text) {
-    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (mem == nullptr) {
         return false;
@@ -37,13 +22,17 @@ bool setClipboardUnicodeText(const std::wstring& text) {
         GlobalFree(mem);
         return false;
     }
-    std::memcpy(ptr, text.c_str(), bytes);
+    std::memcpy(ptr, data, bytes);
     GlobalUnlock(mem);
-    if (SetClipboardData(CF_UNICODETEXT, mem) == nullptr) {
+    if (SetClipboardData(format, mem) == nullptr) {
         GlobalFree(mem);
         return false;
     }
     return true;
+}
+
+bool setClipboardUnicodeText(const std::wstring& text) {
+    return setClipboardBytes(CF_UNICODETEXT, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
 }
 
 bool setClipboardDropFiles(const std::vector<std::wstring>& filePaths) {
@@ -85,28 +74,6 @@ bool setClipboardDropFiles(const std::vector<std::wstring>& filePaths) {
     return true;
 }
 
-bool setClipboardBytes(UINT format, const void* data, size_t bytes) {
-    if (format == 0 || data == nullptr || bytes == 0) {
-        return false;
-    }
-    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (mem == nullptr) {
-        return false;
-    }
-    void* ptr = GlobalLock(mem);
-    if (ptr == nullptr) {
-        GlobalFree(mem);
-        return false;
-    }
-    std::memcpy(ptr, data, bytes);
-    GlobalUnlock(mem);
-    if (SetClipboardData(format, mem) == nullptr) {
-        GlobalFree(mem);
-        return false;
-    }
-    return true;
-}
-
 bool setClipboardDibFromBitmap(Gdiplus::Bitmap* bitmap) {
     const int w = static_cast<int>(bitmap->GetWidth());
     const int h = static_cast<int>(bitmap->GetHeight());
@@ -121,20 +88,13 @@ bool setClipboardDibFromBitmap(Gdiplus::Bitmap* bitmap) {
     const size_t rowBytes = static_cast<size_t>(w) * 4u;
     const size_t pixelBytes = rowBytes * static_cast<size_t>(h);
     std::vector<BYTE> dib(sizeof(BITMAPINFOHEADER) + pixelBytes);
-    BITMAPINFOHEADER bih{};
-    bih.biSize = sizeof(bih);
-    bih.biWidth = w;
-    bih.biHeight = h;  // bottom-up DIB
-    bih.biPlanes = 1;
-    bih.biBitCount = 32;
-    bih.biCompression = BI_RGB;
-    bih.biSizeImage = static_cast<DWORD>(pixelBytes);
+    BITMAPINFOHEADER bih{sizeof(bih), w, h, 1, 32, BI_RGB, static_cast<DWORD>(pixelBytes), 0, 0, 0, 0};
     std::memcpy(dib.data(), &bih, sizeof(bih));
     const auto* srcBase = static_cast<const BYTE*>(bd.Scan0);
     BYTE* dstBase = dib.data() + sizeof(bih);
     for (int y = 0; y < h; ++y) {
-        const BYTE* srcRow = srcBase + static_cast<size_t>(h - 1 - y) * static_cast<size_t>(bd.Stride);
-        std::memcpy(dstBase + static_cast<size_t>(y) * rowBytes, srcRow, rowBytes);
+        std::memcpy(dstBase + static_cast<size_t>(y) * rowBytes,
+                    srcBase + static_cast<size_t>(h - 1 - y) * static_cast<size_t>(bd.Stride), rowBytes);
     }
     bitmap->UnlockBits(&bd);
     return setClipboardBytes(CF_DIB, dib.data(), dib.size());
@@ -143,7 +103,7 @@ bool setClipboardDibFromBitmap(Gdiplus::Bitmap* bitmap) {
 }  // namespace
 
 bool Clipboard::copyText(HWND owner, const std::wstring& text) {
-    ClipboardLock lock(owner);
+    ClipboardScope lock(owner);
     if (!lock.isOpen()) {
         return false;
     }
@@ -153,7 +113,7 @@ bool Clipboard::copyText(HWND owner, const std::wstring& text) {
 
 bool Clipboard::copyFeedbackBundle(HWND owner, const std::wstring& jsonText,
                                    const std::vector<std::wstring>& filePaths) {
-    ClipboardLock lock(owner);
+    ClipboardScope lock(owner);
     if (!lock.isOpen()) {
         return false;
     }
@@ -168,7 +128,7 @@ bool Clipboard::copyImage(HWND owner, Gdiplus::Bitmap* bitmap) {
         return false;
     }
     const std::vector<uint8_t> png = ImageResource::encodePngBytes(bitmap);
-    ClipboardLock lock(owner);
+    ClipboardScope lock(owner);
     if (!lock.isOpen()) {
         return false;
     }

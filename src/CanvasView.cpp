@@ -14,14 +14,11 @@ CanvasView::CanvasView(AnnotationDocument& doc, CommandHistory& history, ImageRe
 
 CanvasView::~CanvasView() = default;
 
-double CanvasView::clampDouble(double value, double minVal, double maxVal) {
-    if (value < minVal) {
-        return minVal;
-    }
-    if (value > maxVal) {
-        return maxVal;
-    }
-    return value;
+void CanvasView::resetSmartHoverState() {
+    hoverBlockIndex_ = -1;
+    smartCandidates_.clear();
+    smartCandidatePos_ = 0;
+    smartSelectedIndices_.clear();
 }
 
 void CanvasView::notifyStatus(const std::wstring& msg) const {
@@ -46,10 +43,7 @@ bool CanvasView::createChild(HINSTANCE instance, HWND parent) {
 void CanvasView::setTool(Tool tool) {
     cancelInteraction();
     tool_ = tool;
-    hoverBlockIndex_ = -1;
-    smartCandidates_.clear();
-    smartCandidatePos_ = 0;
-    smartSelectedIndices_.clear();
+    resetSmartHoverState();
     if (tool_ == Tool::SmartRegion) {
         ensureSmartBlocks();
     }
@@ -74,10 +68,7 @@ void CanvasView::setTool(Tool tool) {
 void CanvasView::clearSmartBlockCache() {
     smartBlocks_.clear();
     smartBlocksReady_ = false;
-    hoverBlockIndex_ = -1;
-    smartCandidates_.clear();
-    smartCandidatePos_ = 0;
-    smartSelectedIndices_.clear();
+    resetSmartHoverState();
     invalidateImageCache();
 }
 
@@ -88,10 +79,7 @@ void CanvasView::setSmartSensitivity(BlockDetector::Sensitivity sensitivity) {
     smartSensitivity_ = sensitivity;
     smartBlocks_.clear();
     smartBlocksReady_ = false;
-    hoverBlockIndex_ = -1;
-    smartCandidates_.clear();
-    smartCandidatePos_ = 0;
-    smartSelectedIndices_.clear();
+    resetSmartHoverState();
     if (tool_ == Tool::SmartRegion) {
         ensureSmartBlocks();
         notifyStatus(L"智能选块灵敏度已切换，已识别 " + std::to_wstring(smartBlocks_.size()) + L" 个候选区块");
@@ -154,7 +142,7 @@ void CanvasView::fitToWindow() {
     const double margin = 24.0 * DpiHelper::scaleFactor(dpi_);
     const double sx = (rc.right - margin * 2) / img.width;
     const double sy = (rc.bottom - margin * 2) / img.height;
-    view_.scale = clampDouble(std::min(sx, sy), kMinZoom, 1.0);
+    view_.scale = std::clamp(std::min(sx, sy), kMinZoom, 1.0);
     view_.offsetX = (rc.right - img.width * view_.scale) / 2.0;
     view_.offsetY = (rc.bottom - img.height * view_.scale) / 2.0;
     invalidate();
@@ -179,7 +167,7 @@ void CanvasView::setHideAnnotations(bool hide) {
 }
 
 void CanvasView::zoomAt(double newScale, int screenX, int screenY) {
-    newScale = clampDouble(newScale, kMinZoom, kMaxZoom);
+    newScale = std::clamp(newScale, kMinZoom, kMaxZoom);
     // 保持光标下的图像点不动
     const double imgX = (screenX - view_.offsetX) / view_.scale;
     const double imgY = (screenY - view_.offsetY) / view_.scale;
@@ -333,13 +321,14 @@ void CanvasView::paintScene(Graphics& g, int width, int height) {
 
     doc_.render(g, view_, image_.bitmap(), selectedId_, dpiScale, hideAnnotations_);
 
-    if (drag_ == Drag::CreateRegion) {
-        const RectI band = RectI::fromPoints(dragImage_, lastImage_);
-        Pen pen(Color(255, 37, 99, 235), 1.5f * dpiScale);
+    if (drag_ == Drag::CreateRegion || drag_ == Drag::CreateMosaic) {
+        const RectF rc = view_.toScreen(RectI::fromPoints(dragImage_, lastImage_));
+        const bool isMosaic = (drag_ == Drag::CreateMosaic);
+        Pen pen(isMosaic ? Color(235, 71, 85, 105) : Color(255, 37, 99, 235), 1.5f * dpiScale);
         pen.SetDashStyle(DashStyleDash);
-        SolidBrush fill(Color(40, 37, 99, 235));
-        g.FillRectangle(&fill, view_.toScreen(band));
-        g.DrawRectangle(&pen, view_.toScreen(band));
+        SolidBrush fill(isMosaic ? Color(55, 71, 85, 105) : Color(40, 37, 99, 235));
+        g.FillRectangle(&fill, rc);
+        g.DrawRectangle(&pen, rc);
     } else if (drag_ == Drag::CreateArrow) {
         Pen pen(Color(240, 239, 68, 68), 3.0f * dpiScale);
         pen.SetStartCap(LineCapRound);
@@ -357,13 +346,6 @@ void CanvasView::paintScene(Graphics& g, int width, int height) {
         pen.SetStartCap(LineCapRound);
         pen.SetEndCap(LineCapRound);
         g.DrawLines(&pen, pts.data(), static_cast<INT>(pts.size()));
-    } else if (drag_ == Drag::CreateMosaic) {
-        const RectI band = RectI::fromPoints(dragImage_, lastImage_);
-        Pen pen(Color(235, 71, 85, 105), 1.5f * dpiScale);
-        pen.SetDashStyle(DashStyleDash);
-        SolidBrush fill(Color(55, 71, 85, 105));
-        g.FillRectangle(&fill, view_.toScreen(band));
-        g.DrawRectangle(&pen, view_.toScreen(band));
     } else if (tool_ == Tool::SmartRegion) {
         if (!smartSelectedIndices_.empty()) {
             std::vector<RectI> selectedRects;

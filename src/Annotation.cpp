@@ -39,6 +39,47 @@ PointI clampRigidTranslation(const RectI& bounds, int dx, int dy, SizeI canvas) 
     return PointI(cx, cy);
 }
 
+JsonValue pointToJson(PointI p) {
+    JsonValue o = JsonValue::object();
+    o.set("x", p.x);
+    o.set("y", p.y);
+    return o;
+}
+
+PointI pointFromJson(const JsonValue& json) {
+    return PointI(json.get("x").asInt(), json.get("y").asInt());
+}
+
+RectI boundingRectOf(const PointI* pts, size_t count) {
+    if (pts == nullptr || count == 0) {
+        return RectI();
+    }
+    int minX = pts[0].x, maxX = minX, minY = pts[0].y, maxY = minY;
+    for (size_t i = 1; i < count; ++i) {
+        minX = std::min(minX, pts[i].x);
+        maxX = std::max(maxX, pts[i].x);
+        minY = std::min(minY, pts[i].y);
+        maxY = std::max(maxY, pts[i].y);
+    }
+    return RectI(minX, minY, maxX, maxY);
+}
+
+PointI rotateAroundRectCenter(double x, double y, const RectI& rect, double deg) {
+    if (std::abs(deg) < 0.01) {
+        return PointI(static_cast<int>(std::lround(x)), static_cast<int>(std::lround(y)));
+    }
+    constexpr double kPi = 3.14159265358979323846;
+    const double cx = (rect.x1 + rect.x2) / 2.0;
+    const double cy = (rect.y1 + rect.y2) / 2.0;
+    const double rad = deg * kPi / 180.0;
+    const double dx = x - cx;
+    const double dy = y - cy;
+    const double c = std::cos(rad);
+    const double s = std::sin(rad);
+    return PointI(static_cast<int>(std::lround(cx + dx * c - dy * s)),
+                  static_cast<int>(std::lround(cy + dx * s + dy * c)));
+}
+
 }  // namespace
 
 PointI ViewTransform::toImage(int sx, int sy) const {
@@ -138,13 +179,11 @@ std::unique_ptr<Annotation> Annotation::fromProject(const JsonValue& json, SizeI
         throw JsonError("annotation id must be positive");
     }
     if (type == "point") {
-        const PointI p(json.get("x").asInt(), json.get("y").asInt());
-        return std::make_unique<PointAnnotation>(id, p.clamped(canvas), comment);
+        return std::make_unique<PointAnnotation>(id, pointFromJson(json).clamped(canvas), comment);
     }
     if (type == "region") {
         const RectI source = rectFromJson(json.get("source")).clamped(canvas);
-        RectI target = json.has("target") ? rectFromJson(json.get("target")) : source;
-        target = target.keptInside(canvas);
+        const RectI target = (json.has("target") ? rectFromJson(json.get("target")) : source).keptInside(canvas);
         if (source.width() < RegionAnnotation::kMinSize || source.height() < RegionAnnotation::kMinSize) {
             throw JsonError("region annotation too small");
         }
@@ -156,11 +195,8 @@ std::unique_ptr<Annotation> Annotation::fromProject(const JsonValue& json, SizeI
         return std::make_unique<GlobalAnnotation>(id, comment);
     }
     if (type == "arrow") {
-        const JsonValue& s = json.get("start");
-        const JsonValue& e = json.get("end");
-        const PointI start = PointI(s.get("x").asInt(), s.get("y").asInt()).clamped(canvas);
-        const PointI end = PointI(e.get("x").asInt(), e.get("y").asInt()).clamped(canvas);
-        return std::make_unique<ArrowAnnotation>(id, start, end, comment);
+        return std::make_unique<ArrowAnnotation>(id, pointFromJson(json.get("start")).clamped(canvas),
+                                                 pointFromJson(json.get("end")).clamped(canvas), comment);
     }
     if (type == "brush") {
         const JsonValue& ptsJson = json.get("points");
@@ -243,10 +279,7 @@ void PointAnnotation::validateSelf(SizeI canvas, std::vector<ValidationIssue>& o
 
 JsonValue PointAnnotation::toFeedback() const {
     JsonValue o = feedbackBase("point");
-    JsonValue p = JsonValue::object();
-    p.set("x", pos_.x);
-    p.set("y", pos_.y);
-    o.set("point", p);
+    o.set("point", pointToJson(pos_));
     o.set("annotations", annotationTexts(comment()));
     return o;
 }
@@ -632,28 +665,16 @@ void ArrowAnnotation::validateSelf(SizeI canvas, std::vector<ValidationIssue>& o
 
 JsonValue ArrowAnnotation::toFeedback() const {
     JsonValue o = feedbackBase("arrow");
-    JsonValue s = JsonValue::object();
-    s.set("x", start_.x);
-    s.set("y", start_.y);
-    JsonValue e = JsonValue::object();
-    e.set("x", end_.x);
-    e.set("y", end_.y);
-    o.set("start", s);
-    o.set("end", e);
+    o.set("start", pointToJson(start_));
+    o.set("end", pointToJson(end_));
     o.set("annotations", annotationTexts(comment()));
     return o;
 }
 
 JsonValue ArrowAnnotation::toProject() const {
     JsonValue o = projectBase("arrow");
-    JsonValue s = JsonValue::object();
-    s.set("x", start_.x);
-    s.set("y", start_.y);
-    JsonValue e = JsonValue::object();
-    e.set("x", end_.x);
-    e.set("y", end_.y);
-    o.set("start", s);
-    o.set("end", e);
+    o.set("start", pointToJson(start_));
+    o.set("end", pointToJson(end_));
     return o;
 }
 
@@ -674,20 +695,7 @@ std::wstring BrushAnnotation::detailText() const {
 }
 
 RectI BrushAnnotation::bounds() const {
-    if (points_.empty()) {
-        return RectI();
-    }
-    int minX = points_[0].x;
-    int maxX = minX;
-    int minY = points_[0].y;
-    int maxY = minY;
-    for (size_t i = 1; i < points_.size(); ++i) {
-        minX = std::min(minX, points_[i].x);
-        maxX = std::max(maxX, points_[i].x);
-        minY = std::min(minY, points_[i].y);
-        maxY = std::max(maxY, points_[i].y);
-    }
-    return RectI(minX, minY, maxX, maxY);
+    return boundingRectOf(points_.data(), points_.size());
 }
 
 bool BrushAnnotation::hitTest(PointI p, int tolerance) const {
@@ -922,16 +930,6 @@ JsonValue MosaicAnnotation::toProject() const {
 
 // ================================================================== EmbeddedImageAnnotation
 
-namespace {
-
-constexpr double kPi = 3.14159265358979323846;
-
-double round4(double v) {
-    return std::round(v * 10000.0) / 10000.0;
-}
-
-}  // namespace
-
 EmbeddedImageAnnotation::EmbeddedImageAnnotation(int id, std::wstring imagePath, std::wstring name, SizeI naturalSize,
                                                  RectI rect, double rotationDeg, std::shared_ptr<Bitmap> bitmap,
                                                  std::wstring comment)
@@ -967,33 +965,11 @@ void EmbeddedImageAnnotation::resize(RegionAnnotation::Handle handle, PointI to,
 }
 
 PointI EmbeddedImageAnnotation::mapPointToLocal(PointI p) const {
-    if (std::abs(rotationDeg_) < 0.01) {
-        return p;
-    }
-    const double cx = (rect_.x1 + rect_.x2) / 2.0;
-    const double cy = (rect_.y1 + rect_.y2) / 2.0;
-    const double rad = -rotationDeg_ * kPi / 180.0;
-    const double dx = p.x - cx;
-    const double dy = p.y - cy;
-    const double c = std::cos(rad);
-    const double s = std::sin(rad);
-    return PointI(static_cast<int>(std::lround(cx + dx * c - dy * s)),
-                  static_cast<int>(std::lround(cy + dx * s + dy * c)));
+    return rotateAroundRectCenter(p.x, p.y, rect_, -rotationDeg_);
 }
 
 PointI EmbeddedImageAnnotation::mapLocalToCanvas(double lx, double ly) const {
-    if (std::abs(rotationDeg_) < 0.01) {
-        return PointI(static_cast<int>(std::lround(lx)), static_cast<int>(std::lround(ly)));
-    }
-    const double cx = (rect_.x1 + rect_.x2) / 2.0;
-    const double cy = (rect_.y1 + rect_.y2) / 2.0;
-    const double rad = rotationDeg_ * kPi / 180.0;
-    const double dx = lx - cx;
-    const double dy = ly - cy;
-    const double c = std::cos(rad);
-    const double s = std::sin(rad);
-    return PointI(static_cast<int>(std::lround(cx + dx * c - dy * s)),
-                  static_cast<int>(std::lround(cy + dx * s + dy * c)));
+    return rotateAroundRectCenter(lx, ly, rect_, rotationDeg_);
 }
 
 PointI EmbeddedImageAnnotation::rotateHandlePos(double viewScale, float dpiScale) const {
@@ -1044,14 +1020,7 @@ RectI EmbeddedImageAnnotation::bounds() const {
         mapLocalToCanvas(rect_.x2, rect_.y2),
         mapLocalToCanvas(rect_.x1, rect_.y2),
     };
-    int minX = c[0].x, maxX = c[0].x, minY = c[0].y, maxY = c[0].y;
-    for (int i = 1; i < 4; ++i) {
-        minX = std::min(minX, c[i].x);
-        maxX = std::max(maxX, c[i].x);
-        minY = std::min(minY, c[i].y);
-        maxY = std::max(maxY, c[i].y);
-    }
-    return RectI(minX, minY, maxX, maxY);
+    return boundingRectOf(c, 4);
 }
 
 bool EmbeddedImageAnnotation::hitTest(PointI p, int tolerance) const {
@@ -1125,6 +1094,7 @@ JsonValue EmbeddedImageAnnotation::toFeedback(SizeI canvas) const {
     emb.set("name", TextUtil::toUtf8(name_));
     emb.set("naturalWidth", naturalSize_.width);
     emb.set("naturalHeight", naturalSize_.height);
+    const auto round4 = [](double v) { return std::round(v * 10000.0) / 10000.0; };
     JsonValue rel = JsonValue::object();
     rel.set("x1", round4(rect_.x1 / cw));
     rel.set("y1", round4(rect_.y1 / ch));

@@ -1,5 +1,6 @@
 #include "FeedbackValidator.h"
 
+#include <algorithm>
 #include <set>
 
 #include "TextUtil.h"
@@ -58,12 +59,8 @@ void FeedbackValidator::checkCrossRules(const AnnotationDocument& doc, std::vect
 }
 
 bool FeedbackValidator::hasErrors(const std::vector<ValidationIssue>& issues) {
-    for (size_t i = 0; i < issues.size(); ++i) {
-        if (issues[i].severity == Severity::Error) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(issues.begin(), issues.end(),
+                       [](const ValidationIssue& i) { return i.severity == Severity::Error; });
 }
 
 std::wstring FeedbackValidator::format(const std::vector<ValidationIssue>& issues, const AnnotationDocument& doc) {

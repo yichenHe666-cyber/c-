@@ -55,13 +55,7 @@ void RecentFiles::add(const std::wstring& path) {
         return;
     }
     const std::wstring key = TextUtil::toLower(norm);
-    for (auto it = items_.begin(); it != items_.end();) {
-        if (TextUtil::toLower(*it) == key) {
-            it = items_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    std::erase_if(items_, [&](const std::wstring& item) { return TextUtil::toLower(item) == key; });
     items_.insert(items_.begin(), norm);
     if (items_.size() > kMaxEntries) {
         items_.resize(kMaxEntries);
@@ -71,16 +65,7 @@ void RecentFiles::add(const std::wstring& path) {
 
 void RecentFiles::remove(const std::wstring& path) {
     const std::wstring key = TextUtil::toLower(normalizePath(path));
-    bool removed = false;
-    for (auto it = items_.begin(); it != items_.end();) {
-        if (TextUtil::toLower(*it) == key) {
-            it = items_.erase(it);
-            removed = true;
-        } else {
-            ++it;
-        }
-    }
-    if (removed) {
+    if (std::erase_if(items_, [&](const std::wstring& item) { return TextUtil::toLower(item) == key; }) > 0) {
         save();
     }
 }

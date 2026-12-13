@@ -134,6 +134,8 @@ private:
     void updateToolButton(HWND btn, const wchar_t* name, Tool target, Tool current);
     void selectListById(int id);
     void updateTitleAndStatus();
+    std::wstring defaultStem(const wchar_t* sampleFallback = L"sample") const;
+    void finishWorkspaceLoad(const std::wstring& statusMsg);
     void resetWorkspace(SizeI size, const std::wstring& imagePath, CanvasSource source,
                         const std::wstring& statusMsg);
 

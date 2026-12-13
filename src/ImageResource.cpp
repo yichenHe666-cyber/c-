@@ -13,6 +13,7 @@
 
 #include "AnnotationDocument.h"
 #include "TextUtil.h"
+#include "Win32Helper.h"
 
 using namespace Gdiplus;
 
@@ -94,24 +95,6 @@ void applyExifOrientation(Bitmap* source) {
 }
 
 }  // namespace
-
-// RAII 封装系统剪贴板开关，防止提前返回或异常导致剪贴板未关闭。
-class ClipboardGuard {
-public:
-    explicit ClipboardGuard(HWND owner) : opened_(OpenClipboard(owner) != FALSE) {}
-    ~ClipboardGuard() {
-        if (opened_) {
-            CloseClipboard();
-        }
-    }
-    ClipboardGuard(const ClipboardGuard&) = delete;
-    ClipboardGuard& operator=(const ClipboardGuard&) = delete;
-
-    bool isOpen() const { return opened_; }
-
-private:
-    bool opened_ = false;
-};
 
 SizeI ImageResource::size() const {
     if (!bitmap_) {
@@ -329,9 +312,23 @@ void ImageResource::loadFromDibBytes(const void* data, size_t size) {
 }
 
 void ImageResource::loadFromClipboard(HWND owner) {
+    const auto loadHBitmapFromOpenClipboard = [&]() -> bool {
+        HANDLE hBmp = GetClipboardData(CF_BITMAP);
+        if (hBmp == nullptr) {
+            return false;
+        }
+        std::unique_ptr<Bitmap> source(Bitmap::FromHBITMAP(static_cast<HBITMAP>(hBmp), nullptr));
+        if (!source || source->GetLastStatus() != Ok) {
+            throw std::runtime_error("无法解析剪贴板图片");
+        }
+        bitmap_ = cloneBitmap(source.get(), "剪贴板图片尺寸超出支持范围", "内存不足，无法粘贴该图片");
+        ++revision_;
+        return true;
+    };
+
     std::wstring droppedFile;
     {
-        ClipboardGuard guard(owner);
+        ClipboardScope guard(owner);
         if (!guard.isOpen()) {
             throw std::runtime_error("无法打开系统剪贴板");
         }
@@ -364,13 +361,9 @@ void ImageResource::loadFromClipboard(HWND owner) {
             return ok;
         };
 
-        if (tryGlobalFormat(pngFmt, [&](const void* p, size_t n) { loadFromEncodedBytes(p, n); })) {
-            return;
-        }
-        if (tryGlobalFormat(CF_DIBV5, [&](const void* p, size_t n) { loadFromDibBytes(p, n); })) {
-            return;
-        }
-        if (tryGlobalFormat(CF_DIB, [&](const void* p, size_t n) { loadFromDibBytes(p, n); })) {
+        if (tryGlobalFormat(pngFmt, [&](const void* p, size_t n) { loadFromEncodedBytes(p, n); }) ||
+            tryGlobalFormat(CF_DIBV5, [&](const void* p, size_t n) { loadFromDibBytes(p, n); }) ||
+            tryGlobalFormat(CF_DIB, [&](const void* p, size_t n) { loadFromDibBytes(p, n); })) {
             return;
         }
 
@@ -396,16 +389,9 @@ void ImageResource::loadFromClipboard(HWND owner) {
         }
 
         if (droppedFile.empty()) {
-            HANDLE hBmp = GetClipboardData(CF_BITMAP);
-            if (hBmp == nullptr) {
+            if (!loadHBitmapFromOpenClipboard()) {
                 throw std::runtime_error("剪贴板中没有图片");
             }
-            std::unique_ptr<Bitmap> source(Bitmap::FromHBITMAP(static_cast<HBITMAP>(hBmp), nullptr));
-            if (!source || source->GetLastStatus() != Ok) {
-                throw std::runtime_error("无法解析剪贴板图片");
-            }
-            bitmap_ = cloneBitmap(source.get(), "剪贴板图片尺寸超出支持范围", "内存不足，无法粘贴该图片");
-            ++revision_;
             return;
         }
     }
@@ -413,17 +399,9 @@ void ImageResource::loadFromClipboard(HWND owner) {
     try {
         loadFromFile(droppedFile);
     } catch (...) {
-        // 剪贴板文件导入失败时安全回退到原生 CF_BITMAP（与官方 0.14.11 行为一致）
-        ClipboardGuard fallbackGuard(owner);
-        if (fallbackGuard.isOpen()) {
-            if (HANDLE hBmp = GetClipboardData(CF_BITMAP)) {
-                std::unique_ptr<Bitmap> source(Bitmap::FromHBITMAP(static_cast<HBITMAP>(hBmp), nullptr));
-                if (source && source->GetLastStatus() == Ok) {
-                    bitmap_ = cloneBitmap(source.get(), "剪贴板图片尺寸超出支持范围", "内存不足，无法粘贴该图片");
-                    ++revision_;
-                    return;
-                }
-            }
+        ClipboardScope fallbackGuard(owner);
+        if (fallbackGuard.isOpen() && loadHBitmapFromOpenClipboard()) {
+            return;
         }
         throw;
     }

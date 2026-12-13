@@ -4,13 +4,7 @@
 #include <algorithm>
 
 inline int clampInt(int value, int minVal, int maxVal) {
-    if (value < minVal) {
-        return minVal;
-    }
-    if (value > maxVal) {
-        return maxVal;
-    }
-    return value;
+    return std::clamp(value, minVal, maxVal);
 }
 
 struct SizeI {

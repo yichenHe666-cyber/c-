@@ -6,6 +6,24 @@
 
 #include "Win32Common.h"
 
+// RAII 封装系统剪贴板开关，供读写两侧共用。
+class ClipboardScope {
+public:
+    explicit ClipboardScope(HWND owner) : opened_(OpenClipboard(owner) != FALSE) {}
+    ~ClipboardScope() {
+        if (opened_) {
+            CloseClipboard();
+        }
+    }
+    ClipboardScope(const ClipboardScope&) = delete;
+    ClipboardScope& operator=(const ClipboardScope&) = delete;
+
+    bool isOpen() const { return opened_; }
+
+private:
+    bool opened_ = false;
+};
+
 class Clipboard {
 public:
     static bool copyText(HWND owner, const std::wstring& text);

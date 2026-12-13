@@ -7,6 +7,31 @@
 #include "ImageResource.h"
 #include "TextUtil.h"
 
+namespace {
+
+std::wstring resolveProjectAssetPath(const std::wstring& rawPath, const std::wstring& projectPath) {
+    if (rawPath.empty()) {
+        return {};
+    }
+    const std::wstring projDir = FileUtil::directoryOf(projectPath);
+    std::vector<std::wstring> candidates;
+    if (std::filesystem::path(rawPath).is_relative() && !projDir.empty()) {
+        candidates.push_back(FileUtil::resolveRelativePath(rawPath, projDir));
+    }
+    candidates.push_back(rawPath);
+    if (!projectPath.empty()) {
+        candidates.push_back(FileUtil::siblingPath(projectPath, FileUtil::fileName(rawPath)));
+    }
+    for (const std::wstring& c : candidates) {
+        if (!c.empty() && FileUtil::exists(c)) {
+            return std::filesystem::path(c).lexically_normal().wstring();
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
 // ================================================================== ProjectSerializer
 
 std::string ProjectSerializer::save(const AnnotationDocument& doc, const std::wstring& projectPath) const {
@@ -100,23 +125,7 @@ ProjectSerializer::LoadedProject ProjectSerializer::load(const std::string& json
         if (rawPath.empty()) {
             throw JsonError("非示例项目缺少图片路径");
         }
-        const std::wstring projDir = FileUtil::directoryOf(projectPath);
-        const std::filesystem::path rawFs(rawPath);
-        std::vector<std::wstring> candidates;
-        if (rawFs.is_relative()) {
-            candidates.push_back(FileUtil::resolveRelativePath(rawPath, projDir));
-            candidates.push_back(rawPath);
-            candidates.push_back(FileUtil::siblingPath(projectPath, FileUtil::fileName(rawPath)));
-        } else {
-            candidates.push_back(rawPath);
-            candidates.push_back(FileUtil::siblingPath(projectPath, FileUtil::fileName(rawPath)));
-        }
-        for (const std::wstring& candidate : candidates) {
-            if (!candidate.empty() && FileUtil::exists(candidate)) {
-                p.imagePath = std::filesystem::path(candidate).lexically_normal().wstring();
-                break;
-            }
-        }
+        p.imagePath = resolveProjectAssetPath(rawPath, projectPath);
         if (p.imagePath.empty()) {
             throw DocumentError("找不到项目引用的图片：" + TextUtil::toUtf8(rawPath));
         }
@@ -130,7 +139,6 @@ ProjectSerializer::LoadedProject ProjectSerializer::load(const std::string& json
         throw JsonError("批注数量超过上限");
     }
     std::set<int> ids;
-    const std::wstring projDir = FileUtil::directoryOf(projectPath);
     for (size_t i = 0; i < list.size(); ++i) {
         auto a = Annotation::fromProject(list.at(i), p.canvas);
         if (!ids.insert(a->id()).second) {
@@ -138,28 +146,13 @@ ProjectSerializer::LoadedProject ProjectSerializer::load(const std::string& json
         }
         if (a->kind() == AnnotationKind::EmbeddedImage) {
             auto* emb = static_cast<EmbeddedImageAnnotation*>(a.get());
-            if (!emb->imagePath().empty()) {
-                const std::wstring rawPath = emb->imagePath();
-                const std::filesystem::path rawFs(rawPath);
-                std::vector<std::wstring> cands;
-                if (rawFs.is_relative() && !projDir.empty()) {
-                    cands.push_back(FileUtil::resolveRelativePath(rawPath, projDir));
-                }
-                cands.push_back(rawPath);
-                if (!projectPath.empty()) {
-                    cands.push_back(FileUtil::siblingPath(projectPath, FileUtil::fileName(rawPath)));
-                }
-                for (const std::wstring& c : cands) {
-                    if (!c.empty() && FileUtil::exists(c)) {
-                        const std::wstring resolved = std::filesystem::path(c).lexically_normal().wstring();
-                        emb->setImagePath(resolved);
-                        try {
-                            emb->setBitmap(ImageResource::loadBitmapFromFile(resolved));
-                        } catch (...) {
-                            // 贴图文件损坏时保留占位框，允许继续编辑项目
-                        }
-                        break;
-                    }
+            const std::wstring resolved = resolveProjectAssetPath(emb->imagePath(), projectPath);
+            if (!resolved.empty()) {
+                emb->setImagePath(resolved);
+                try {
+                    emb->setBitmap(ImageResource::loadBitmapFromFile(resolved));
+                } catch (...) {
+                    // 贴图文件损坏时保留占位框，允许继续编辑项目
                 }
             }
         }

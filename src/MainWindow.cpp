@@ -569,16 +569,27 @@ void MainWindow::setTool(Tool tool) {
     syncToolButtons();
 }
 
+std::wstring MainWindow::defaultStem(const wchar_t* sampleFallback) const {
+    if (!doc_.imagePath().empty()) {
+        return FileUtil::baseName(doc_.imagePath());
+    }
+    return doc_.isClipboardCanvas() ? L"clipboard" : std::wstring(sampleFallback);
+}
+
+void MainWindow::finishWorkspaceLoad(const std::wstring& statusMsg) {
+    clearAutoSave();
+    lastAutoSavedSeq_ = docChangeSeq_;
+    canvas_.fitToWindow();
+    setStatus(statusMsg);
+}
+
 void MainWindow::resetWorkspace(SizeI size, const std::wstring& imagePath, CanvasSource source,
                                 const std::wstring& statusMsg) {
     projectPath_.clear();
     history_.clear();
     canvas_.clearSmartBlockCache();
     doc_.reset(size, imagePath, source);
-    clearAutoSave();
-    lastAutoSavedSeq_ = docChangeSeq_;
-    canvas_.fitToWindow();
-    setStatus(statusMsg);
+    finishWorkspaceLoad(statusMsg);
 }
 
 void MainWindow::openSampleCanvas() {
@@ -617,10 +628,7 @@ void MainWindow::openProjectFile(const std::wstring& path) {
     history_.clear();
     canvas_.clearSmartBlockCache();
     ser.apply(loaded, doc_);
-    clearAutoSave();
-    lastAutoSavedSeq_ = docChangeSeq_;
-    canvas_.fitToWindow();
-    setStatus(L"已打开项目：" + FileUtil::fileName(path));
+    finishWorkspaceLoad(L"已打开项目：" + FileUtil::fileName(path));
     recordRecentFile(path);
 }
 
@@ -693,11 +701,8 @@ bool MainWindow::promptRecoveryIfAvailable() {
         }
         doc_.markDirty();
         projectPath_ = rec.originalProjectPath;
-        autoSave_->clear();
-        lastAutoSavedSeq_ = docChangeSeq_;
-        canvas_.fitToWindow();
         syncUiFromDocument();
-        setStatus(L"已从自动保存备份恢复批注");
+        finishWorkspaceLoad(L"已从自动保存备份恢复批注");
         return true;
     } catch (const std::exception& e) {
         autoSave_->clear();
@@ -852,11 +857,8 @@ bool MainWindow::cmdSaveProject(bool saveAs) {
     }
     std::wstring target = projectPath_;
     if (saveAs || target.empty()) {
-        const std::wstring base = !doc_.imagePath().empty()
-                                      ? FileUtil::baseName(doc_.imagePath())
-                                      : (doc_.isClipboardCanvas() ? L"clipboard" : L"annotation");
         target = FileDialog::saveFile(hwnd(), L"保存项目", L"EditHere Lite 项目 (*.ehproj)\0*.ehproj\0", L"ehproj",
-                                      base + L".ehproj");
+                                      defaultStem(L"annotation") + L".ehproj");
         if (target.empty()) {
             return false;
         }
@@ -885,12 +887,8 @@ void MainWindow::cmdExportFeedbackJson() {
     if (!runExportValidation()) {
         return;
     }
-    const std::wstring base = !doc_.imagePath().empty()
-                                  ? FileUtil::baseName(doc_.imagePath())
-                                  : (doc_.isClipboardCanvas() ? L"clipboard" : L"sample");
-    const std::wstring suggested = base + L".feedback.json";
-    const std::wstring path =
-        FileDialog::saveFile(hwnd(), L"导出反馈 JSON", L"JSON 文件 (*.json)\0*.json\0", L"json", suggested);
+    const std::wstring path = FileDialog::saveFile(hwnd(), L"导出反馈 JSON", L"JSON 文件 (*.json)\0*.json\0", L"json",
+                                                   defaultStem() + L".feedback.json");
     if (path.empty()) {
         return;
     }
@@ -934,10 +932,7 @@ void MainWindow::cmdCopyFeedbackJson() {
         std::filesystem::remove(entry.path(), rmEc);
     }
 
-    const std::wstring stem = !doc_.imagePath().empty()
-                                  ? FileUtil::baseName(doc_.imagePath())
-                                  : (doc_.isClipboardCanvas() ? L"clipboard" : L"sample");
-    const std::wstring bundleJsonPath = FileUtil::joinPath(bundleDir, stem + L".feedback.json");
+    const std::wstring bundleJsonPath = FileUtil::joinPath(bundleDir, defaultStem() + L".feedback.json");
     const auto bundle = FeedbackExporter().exportBundle(doc_, image_, bundleJsonPath);
 
     if (Clipboard::copyFeedbackBundle(hwnd(), TextUtil::toWide(bundle.json), {bundle.jsonPath, bundle.imagePath})) {
@@ -968,9 +963,8 @@ void MainWindow::cmdExportPreviewPng() {
         showError(L"无法导出", L"当前没有打开画布");
         return;
     }
-    const std::wstring base = doc_.imagePath().empty() ? L"sample" : FileUtil::baseName(doc_.imagePath());
-    const std::wstring path =
-        FileDialog::saveFile(hwnd(), L"导出批注预览图", L"PNG 图片 (*.png)\0*.png\0", L"png", base + L"_annotated.png");
+    const std::wstring path = FileDialog::saveFile(hwnd(), L"导出批注预览图", L"PNG 图片 (*.png)\0*.png\0", L"png",
+                                                   defaultStem() + L"_annotated.png");
     if (path.empty()) {
         return;
     }

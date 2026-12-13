@@ -1,5 +1,7 @@
 #include "AnnotationDocument.h"
 
+#include <algorithm>
+
 void AnnotationDocument::reset(SizeI canvas, std::wstring imagePath) {
     const CanvasSource inferredSource = imagePath.empty() ? CanvasSource::Sample : CanvasSource::File;
     reset(canvas, std::move(imagePath), inferredSource);
@@ -107,31 +109,17 @@ std::vector<std::unique_ptr<Annotation>> AnnotationDocument::removeAll() {
 }
 
 bool AnnotationDocument::hasMosaic() const {
-    for (size_t i = 0; i < items_.size(); ++i) {
-        if (items_[i]->kind() == AnnotationKind::Mosaic) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(items_.begin(), items_.end(),
+                       [](const auto& a) { return a->kind() == AnnotationKind::Mosaic; });
 }
 
 bool AnnotationDocument::hasMovedRegions() const {
-    for (size_t i = 0; i < items_.size(); ++i) {
-        if (items_[i]->canResetMovement()) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(items_.begin(), items_.end(), [](const auto& a) { return a->canResetMovement(); });
 }
 
 int AnnotationDocument::embeddedImageCount() const {
-    int count = 0;
-    for (size_t i = 0; i < items_.size(); ++i) {
-        if (items_[i]->kind() == AnnotationKind::EmbeddedImage) {
-            ++count;
-        }
-    }
-    return count;
+    return static_cast<int>(std::count_if(items_.begin(), items_.end(),
+                                          [](const auto& a) { return a->kind() == AnnotationKind::EmbeddedImage; }));
 }
 
 Annotation* AnnotationDocument::hitTest(PointI p, int tolerance) const {
@@ -178,47 +166,25 @@ void AnnotationDocument::render(Gdiplus::Graphics& g, const ViewTransform& view,
     }
 
     const PaintContext normalCtx{g, view, image, false, dpiScale, false};
+    for (const auto& item : items_) {
+        item->paintHole(normalCtx);
+    }
 
-    // 第一遍：大爆炸留下的空洞
-    for (size_t i = 0; i < items_.size(); ++i) {
-        items_[i]->paintHole(normalCtx);
-    }
-    // 第二遍：马赛克打码（在普通批注之下）
-    for (size_t i = 0; i < items_.size(); ++i) {
-        const Annotation* a = items_[i].get();
-        if (a->kind() == AnnotationKind::Mosaic && a->id() != selectedId) {
-            a->paint(normalCtx);
+    // 固定绘制层序：马赛克 -> 贴图 -> 框批注 -> 箭头/画笔 -> 点批注 -> 选中项
+    constexpr AnnotationKind kLayers[5][2] = {
+        {AnnotationKind::Mosaic, AnnotationKind::Mosaic},
+        {AnnotationKind::EmbeddedImage, AnnotationKind::EmbeddedImage},
+        {AnnotationKind::Region, AnnotationKind::Region},
+        {AnnotationKind::Arrow, AnnotationKind::Brush},
+        {AnnotationKind::Point, AnnotationKind::Point},
+    };
+    for (const auto& layer : kLayers) {
+        for (const auto& item : items_) {
+            if ((item->kind() == layer[0] || item->kind() == layer[1]) && item->id() != selectedId) {
+                item->paint(normalCtx);
+            }
         }
     }
-    // 第三遍：贴图批注
-    for (size_t i = 0; i < items_.size(); ++i) {
-        const Annotation* a = items_[i].get();
-        if (a->kind() == AnnotationKind::EmbeddedImage && a->id() != selectedId) {
-            a->paint(normalCtx);
-        }
-    }
-    // 第四遍：框批注
-    for (size_t i = 0; i < items_.size(); ++i) {
-        const Annotation* a = items_[i].get();
-        if (a->kind() == AnnotationKind::Region && a->id() != selectedId) {
-            a->paint(normalCtx);
-        }
-    }
-    // 第五遍：箭头与画笔
-    for (size_t i = 0; i < items_.size(); ++i) {
-        const Annotation* a = items_[i].get();
-        if ((a->kind() == AnnotationKind::Arrow || a->kind() == AnnotationKind::Brush) && a->id() != selectedId) {
-            a->paint(normalCtx);
-        }
-    }
-    // 第六遍：点批注（总在最上层）
-    for (size_t i = 0; i < items_.size(); ++i) {
-        const Annotation* a = items_[i].get();
-        if (a->kind() == AnnotationKind::Point && a->id() != selectedId) {
-            a->paint(normalCtx);
-        }
-    }
-    // 第七遍：选中项最后绘制
     if (const Annotation* sel = findById(selectedId)) {
         const PaintContext selectedCtx{g, view, image, true, dpiScale, false};
         sel->paint(selectedCtx);
