@@ -890,6 +890,151 @@ static void testP2Features() {
     Gdiplus::GdiplusShutdown(token);
 }
 
+static void testOfficial014Sync() {
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    CHECK(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok);
+    if (token == 0) {
+        return;
+    }
+
+    const std::filesystem::path tmpRoot =
+        std::filesystem::temp_directory_path() / L"EditHereLite_014_Test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpRoot, ec);
+    std::filesystem::create_directories(tmpRoot, ec);
+
+    {
+        // 1. 8向拉伸、Shift等比缩放与边界停止
+        RegionAnnotation r(1, RectI(100, 100, 200, 150), L"测试框");
+        CHECK(r.hitHandle(PointI(150, 100), 3) == RegionAnnotation::Handle::Top);
+        CHECK(r.hitHandle(PointI(200, 125), 3) == RegionAnnotation::Handle::Right);
+        r.resizeTarget(RegionAnnotation::Handle::Right, PointI(260, 125), SizeI(400, 300), false);
+        CHECK(r.target().width() == 160 && r.target().height() == 50);
+
+        RegionAnnotation rAspect(2, RectI(100, 100, 200, 150), L"等比");
+        rAspect.resizeTarget(RegionAnnotation::Handle::BottomRight, PointI(300, 200), SizeI(400, 300), true);
+        CHECK(rAspect.target().width() == 200 && rAspect.target().height() == 100);
+        // 超出画布边界时按等比停在边界内
+        rAspect.resizeTarget(RegionAnnotation::Handle::BottomRight, PointI(900, 900), SizeI(400, 300), true);
+        CHECK(rAspect.target().x2 <= 400 && rAspect.target().y2 <= 300);
+        CHECK(std::abs(static_cast<double>(rAspect.target().width()) / rAspect.target().height() - 2.0) < 0.05);
+
+        // 2. 可撤销的全部复原位移 + 重叠优先小组件命中
+        AnnotationDocument doc;
+        doc.reset(SizeI(600, 400), L"", CanvasSource::Sample);
+        auto outer = std::make_unique<RegionAnnotation>(doc.allocateId(), RectI(50, 50, 350, 300), L"外框");
+        outer->moveTarget(30, 20, doc.canvas());
+        auto inner = std::make_unique<RegionAnnotation>(doc.allocateId(), RectI(100, 100, 180, 160), L"内框");
+        inner->moveTarget(15, 10, doc.canvas());
+        const int innerId = inner->id();
+        doc.insert(0, std::move(outer));
+        doc.insert(1, std::move(inner));
+        CHECK(doc.hitTest(PointI(140, 130), 2)->id() == innerId);
+
+        CommandHistory history;
+        CHECK(doc.hasMovedRegions());
+        history.execute(std::make_unique<ResetAllMovementsCommand>(), doc);
+        CHECK(!doc.hasMovedRegions());
+        CHECK(history.undo(doc));
+        CHECK(doc.hasMovedRegions());
+        CHECK(history.redo(doc));
+        CHECK(!doc.hasMovedRegions());
+
+        // 3. 智能选块嵌套候选列表按面积升序
+        const std::vector<RectI> blocks = {RectI(0, 0, 300, 300), RectI(20, 20, 120, 120), RectI(40, 40, 80, 80)};
+        const std::vector<int> hits = BlockDetector::hitAll(blocks, PointI(60, 60));
+        CHECK(hits.size() == 3 && hits[0] == 2 && hits[1] == 1 && hits[2] == 0);
+
+        // 4. 贴图批注：旋转 15° 吸附、空意见通过校验、feedback-minimal-4 导出、.ehproj 往返与 32 张上限
+        ImageResource baseImg;
+        baseImg.createSample(SizeI(600, 400));
+        const std::filesystem::path stickerPath = tmpRoot / L"sticker.png";
+        {
+            ImageResource stickerImg;
+            stickerImg.createSample(SizeI(120, 80));
+            stickerImg.savePng(stickerPath.wstring());
+        }
+        auto stickerBmp = ImageResource::loadBitmapFromFile(stickerPath.wstring());
+        CHECK(stickerBmp != nullptr && stickerBmp->GetWidth() == 120 && stickerBmp->GetHeight() == 80);
+
+        AnnotationDocument embDoc;
+        embDoc.reset(SizeI(600, 400), L"", CanvasSource::Sample);
+        auto emb = std::make_unique<EmbeddedImageAnnotation>(embDoc.allocateId(), stickerPath.wstring(), L"sticker.png",
+                                                             SizeI(120, 80), RectI(100, 80, 220, 160), 0.0, stickerBmp);
+        emb->setRotationDeg(23.0, true);  // Shift 15° 吸附 -> 30°
+        CHECK(std::abs(emb->rotationDeg() - 30.0) < 0.01);
+        embDoc.insert(0, std::move(emb));
+
+        // 贴图文字说明可留空（官方 0.14.20）
+        const auto embIssues = FeedbackValidator().validate(embDoc);
+        CHECK(!FeedbackValidator::hasErrors(embIssues));
+
+        const JsonValue fb = FeedbackExporter().build(embDoc, L"sample.png");
+        CHECK(fb.get("objects").size() == 1);
+        const JsonValue& fbObj = fb.get("objects").at(0);
+        CHECK(fbObj.get("kind").asString() == "region");
+        CHECK(fbObj.has("embeddedImage"));
+        CHECK(fbObj.get("embeddedImage").get("name").asString() == "sticker.png");
+        CHECK(fbObj.get("embeddedImage").get("naturalWidth").asInt() == 120);
+        CHECK(std::abs(fbObj.get("embeddedImage").get("rotation").asNumber() - 30.0) < 0.01);
+        CHECK(fbObj.get("embeddedImage").get("relativeRect").has("x1"));
+
+        // .ehproj 往返保留旋转角度与贴图位图
+        const std::filesystem::path projPath = tmpRoot / L"emb.ehproj";
+        ProjectSerializer ser;
+        ser.saveToFile(embDoc, baseImg, projPath.wstring());
+        auto loaded = ser.load(FileUtil::readAll(projPath.wstring()), projPath.wstring());
+        AnnotationDocument embDoc2;
+        ser.apply(loaded, embDoc2);
+        CHECK(embDoc2.embeddedImageCount() == 1);
+        const auto* emb2 = static_cast<const EmbeddedImageAnnotation*>(embDoc2.at(0));
+        CHECK(std::abs(emb2->rotationDeg() - 30.0) < 0.01);
+        CHECK(emb2->bitmap() != nullptr);
+
+        // 渲染带批注图 & 隐藏批注模式 & 无损 PNG 编码
+        auto annotated = baseImg.renderAnnotatedBitmap(embDoc2);
+        CHECK(annotated != nullptr && annotated->GetWidth() == 600);
+        CHECK(!ImageResource::encodePngBytes(annotated.get()).empty());
+        {
+            Gdiplus::Bitmap hiddenOut(600, 400, PixelFormat32bppPARGB);
+            Gdiplus::Graphics g(&hiddenOut);
+            embDoc2.render(g, ViewTransform{1.0, 0.0, 0.0}, baseImg.bitmap(), -1, 1.0f, true);
+            CHECK(hiddenOut.GetLastStatus() == Gdiplus::Ok);
+        }
+
+        // 32 张贴图上限检查
+        for (int i = 1; i < EmbeddedImageAnnotation::kMaxPerDocument; ++i) {
+            embDoc2.insert(embDoc2.count(), std::make_unique<EmbeddedImageAnnotation>(
+                                                embDoc2.allocateId(), stickerPath.wstring(), L"s.png", SizeI(120, 80),
+                                                RectI(10, 10, 50, 50), 0.0, stickerBmp));
+        }
+        bool threwLimit = false;
+        try {
+            embDoc2.insert(embDoc2.count(), std::make_unique<EmbeddedImageAnnotation>(
+                                                embDoc2.allocateId(), stickerPath.wstring(), L"s.png", SizeI(120, 80),
+                                                RectI(10, 10, 50, 50), 0.0, stickerBmp));
+        } catch (const DocumentError&) {
+            threwLimit = true;
+        }
+        CHECK(threwLimit);
+
+        // 5. 图片格式错误细分（官方 0.14.11）
+        const std::filesystem::path badFmtPath = tmpRoot / L"fake.png";
+        FileUtil::writeAll(badFmtPath.wstring(), "not a real image payload");
+        bool threwUnknownFmt = false;
+        try {
+            ImageResource::loadBitmapFromFile(badFmtPath.wstring());
+        } catch (const std::runtime_error& e) {
+            threwUnknownFmt = std::string(e.what()).find("格式") != std::string::npos;
+        }
+        CHECK(threwUnknownFmt);
+    }
+
+    std::filesystem::remove_all(tmpRoot, ec);
+    Gdiplus::GdiplusShutdown(token);
+}
+
 int main() {
     testJson();
     testDocumentAndCommands();
@@ -901,6 +1046,7 @@ int main() {
     testP0PersistenceAndExport();
     testP1ExperienceAndPerformance();
     testP2Features();
+    testOfficial014Sync();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

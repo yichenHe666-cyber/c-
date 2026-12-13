@@ -25,6 +25,7 @@ public:
         ID_FILE_SAVE_PROJECT_AS,
         ID_FILE_EXPORT_JSON,
         ID_FILE_COPY_JSON,
+        ID_FILE_COPY_ANNOTATED,
         ID_FILE_EXPORT_PREVIEW,
         ID_FILE_EXIT,
         ID_FILE_CAPTURE_SCREEN,
@@ -36,8 +37,10 @@ public:
         ID_EDIT_REDO,
         ID_EDIT_DELETE,
         ID_EDIT_RESET_MOVE,
+        ID_EDIT_RESET_ALL_MOVES,
         ID_EDIT_CLEAR_ALL,
         ID_EDIT_ADD_GLOBAL,
+        ID_EDIT_EMBED_IMAGE,
 
         ID_TOOL_SELECT = 1201,
         ID_TOOL_POINT,
@@ -55,6 +58,8 @@ public:
         ID_VIEW_ZOOM_IN = 1301,
         ID_VIEW_ZOOM_OUT,
         ID_VIEW_FIT,
+        ID_VIEW_ACTUAL_SIZE,
+        ID_VIEW_HIDE_ANNOTATIONS,
 
         ID_ANALYZE_VALIDATE = 1401,
         ID_ANALYZE_STATS,
@@ -80,6 +85,7 @@ public:
     // 供外部或自动化稳定性测试直接调用的公共操作入口。
     void openSampleCanvas();
     void openImageFile(const std::wstring& path);
+    void embedImageFile(const std::wstring& path);
     void openProjectFile(const std::wstring& path);
     void openFileByPath(const std::wstring& path);
     bool saveProjectToPath(const std::wstring& path);
@@ -144,10 +150,14 @@ private:
     bool cmdSaveProject(bool saveAs);
     void cmdExportFeedbackJson();
     void cmdCopyFeedbackJson();
+    void cmdCopyAnnotatedImage();
     void cmdExportPreviewPng();
     void cmdAddGlobalAnnotation();
+    void cmdEmbedImage();
     void cmdDeleteSelected();
     void cmdResetMovement();
+    void cmdResetAllMovements();
+    void cmdToggleHideAnnotations();
     void cmdClearAll();
     void cmdValidate();
     void cmdShowStats();

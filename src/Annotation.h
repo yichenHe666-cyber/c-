@@ -9,6 +9,7 @@
 //   ArrowAnnotation   箭头批注：从起点指向终点的明确指示
 //   BrushAnnotation   画笔批注：自由手绘折线路径
 //   MosaicAnnotation  马赛克批注：对敏感区域打码（导出时烧录进图片）
+//   EmbeddedImageAnnotation 贴图批注：画布内嵌入图片，支持 8 向缩放、旋转与编号卡片
 #pragma once
 
 #include <memory>
@@ -21,7 +22,7 @@
 
 struct ValidationIssue;
 
-enum class AnnotationKind { Point, Region, Global, Arrow, Brush, Mosaic };
+enum class AnnotationKind { Point, Region, Global, Arrow, Brush, Mosaic, EmbeddedImage };
 
 // 图像坐标 <-> 屏幕坐标的变换（缩放 + 平移）。
 struct ViewTransform {
@@ -47,6 +48,7 @@ struct PaintContext {
     Gdiplus::Bitmap* image;  // 原始图片，用于“大爆炸”时绘制被移动的像素块
     bool selected;
     float dpiScale = 1.0f;
+    bool hideAnnotations = false;  // 隐藏批注时保留贴图画面并隐藏编号、选框与手柄
 };
 
 class Annotation {
@@ -89,12 +91,16 @@ public:
 
     // 生成 feedback-minimal-4 中的一个对象。
     virtual JsonValue toFeedback() const = 0;
+    virtual JsonValue toFeedback(SizeI canvas) const {
+        (void)canvas;
+        return toFeedback();
+    }
     // 生成项目文件中的一条记录（可完整还原）。
     virtual JsonValue toProject() const = 0;
     virtual std::unique_ptr<Annotation> clone() const = 0;
 
     // 列表显示用的一行摘要。
-    std::wstring summary() const;
+    virtual std::wstring summary() const;
 
     // 根据项目文件记录创建对应子类实例（简单工厂）。
     static std::unique_ptr<Annotation> fromProject(const JsonValue& json, SizeI canvas);
@@ -144,7 +150,17 @@ class RegionAnnotation : public Annotation {
 public:
     static constexpr int kMinSize = 4;  // 业务规则：框选边长至少 4 像素
 
-    enum class Handle { None = -1, TopLeft = 0, TopRight = 1, BottomRight = 2, BottomLeft = 3 };
+    enum class Handle {
+        None = -1,
+        TopLeft = 0,
+        TopRight = 1,
+        BottomRight = 2,
+        BottomLeft = 3,
+        Top = 4,
+        Right = 5,
+        Bottom = 6,
+        Left = 7
+    };
 
     RegionAnnotation(int id, RectI source, std::wstring comment = L"");
 
@@ -155,9 +171,15 @@ public:
 
     // 仅移动目标位置（大爆炸）。
     void moveTarget(int dx, int dy, SizeI canvas);
-    // 拖动目标的某个角来缩放，保持最小尺寸。
-    void resizeTarget(Handle handle, PointI to, SizeI canvas);
+    // 拖动目标的 8 个手柄缩放，保持最小尺寸；keepAspect 为真时锁定原始宽高比并在边界停下。
+    void resizeTarget(Handle handle, PointI to, SizeI canvas, bool keepAspect = false);
     Handle hitHandle(PointI p, int tolerance) const;
+
+    // 共用 8 向手柄计算工具（供框批注与贴图批注复用）。
+    static Handle hitRectHandle(const RectI& rect, PointI p, int tolerance);
+    static RectI resizeRect(const RectI& base, Handle handle, PointI to, SizeI canvas, int minSize, bool keepAspect);
+    static void paintRectHandles(Gdiplus::Graphics& g, const Gdiplus::RectF& dst, Gdiplus::Color accent,
+                                 float dpiScale);
 
     double scaleX() const;
     double scaleY() const;
@@ -281,4 +303,56 @@ public:
 private:
     RectI rect_;
     int blockSize_;
+};
+
+class EmbeddedImageAnnotation : public Annotation {
+public:
+    static constexpr int kMinSize = 16;
+    static constexpr int kMaxPerDocument = 32;
+
+    EmbeddedImageAnnotation(int id, std::wstring imagePath, std::wstring name, SizeI naturalSize, RectI rect,
+                            double rotationDeg = 0.0, std::shared_ptr<Gdiplus::Bitmap> bitmap = nullptr,
+                            std::wstring comment = L"");
+
+    const std::wstring& imagePath() const { return imagePath_; }
+    void setImagePath(std::wstring path) { imagePath_ = std::move(path); }
+    const std::wstring& name() const { return name_; }
+    SizeI naturalSize() const { return naturalSize_; }
+    const RectI& rect() const { return rect_; }
+    double rotationDeg() const { return rotationDeg_; }
+
+    void setBitmap(std::shared_ptr<Gdiplus::Bitmap> bitmap) { bitmap_ = std::move(bitmap); }
+    Gdiplus::Bitmap* bitmap() const { return bitmap_.get(); }
+    void setRect(const RectI& rect, SizeI canvas) { rect_ = rect.keptInside(canvas); }
+    void setRotationDeg(double deg, bool snap15 = false);
+    void resize(RegionAnnotation::Handle handle, PointI to, SizeI canvas, bool keepAspect = false);
+
+    RegionAnnotation::Handle hitHandle(PointI p, int tolerance) const;
+    bool hitRotateHandle(PointI p, int tolerance, double viewScale, float dpiScale) const;
+    PointI rotateHandlePos(double viewScale, float dpiScale) const;
+    PointI mapPointToLocal(PointI p) const;
+    PointI mapLocalToCanvas(double lx, double ly) const;
+    static double normalizeRotation(double deg);
+
+    AnnotationKind kind() const override { return AnnotationKind::EmbeddedImage; }
+    std::wstring kindLabel() const override { return L"贴图"; }
+    std::wstring detailText() const override;
+    std::wstring summary() const override;
+    RectI bounds() const override;
+    bool hitTest(PointI p, int tolerance) const override;
+    void translate(int dx, int dy, SizeI canvas) override;
+    void paint(const PaintContext& ctx) const override;
+    void validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const override;
+    JsonValue toFeedback() const override;
+    JsonValue toFeedback(SizeI canvas) const override;
+    JsonValue toProject() const override;
+    std::unique_ptr<Annotation> clone() const override { return std::make_unique<EmbeddedImageAnnotation>(*this); }
+
+private:
+    std::wstring imagePath_;
+    std::wstring name_;
+    SizeI naturalSize_;
+    RectI rect_;
+    double rotationDeg_ = 0.0;
+    std::shared_ptr<Gdiplus::Bitmap> bitmap_;
 };

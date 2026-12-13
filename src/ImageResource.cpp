@@ -6,6 +6,8 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
 
@@ -46,6 +48,51 @@ private:
     IStream* stream_ = nullptr;
 };
 
+bool hasKnownImageSignature(const std::wstring& path) {
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    if (!in) {
+        return false;
+    }
+    unsigned char hdr[12]{};
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    const std::streamsize n = in.gcount();
+    if (n < 4) {
+        return false;
+    }
+    if (n >= 8 && hdr[0] == 0x89 && hdr[1] == 'P' && hdr[2] == 'N' && hdr[3] == 'G') return true;
+    if (hdr[0] == 0xFF && hdr[1] == 0xD8 && hdr[2] == 0xFF) return true;  // JPEG
+    if (hdr[0] == 'B' && hdr[1] == 'M') return true;                      // BMP
+    if (n >= 6 && hdr[0] == 'G' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == '8') return true;
+    if ((hdr[0] == 'I' && hdr[1] == 'I' && hdr[2] == 42 && hdr[3] == 0) ||
+        (hdr[0] == 'M' && hdr[1] == 'M' && hdr[2] == 0 && hdr[3] == 42)) return true;  // TIFF
+    return false;
+}
+
+void applyExifOrientation(Bitmap* source) {
+    constexpr PROPID kOrientationTag = 0x0112;
+    const UINT propSize = source->GetPropertyItemSize(kOrientationTag);
+    if (propSize < sizeof(PropertyItem) + sizeof(uint16_t)) {
+        return;
+    }
+    std::vector<BYTE> buf(propSize);
+    auto* item = reinterpret_cast<PropertyItem*>(buf.data());
+    if (source->GetPropertyItem(kOrientationTag, propSize, item) != Ok || item->value == nullptr || item->length < 2) {
+        return;
+    }
+    uint16_t orient = 1;
+    std::memcpy(&orient, item->value, sizeof(orient));
+    switch (orient) {
+        case 2: source->RotateFlip(RotateNoneFlipX); break;
+        case 3: source->RotateFlip(Rotate180FlipNone); break;
+        case 4: source->RotateFlip(RotateNoneFlipY); break;
+        case 5: source->RotateFlip(Rotate90FlipX); break;
+        case 6: source->RotateFlip(Rotate90FlipNone); break;
+        case 7: source->RotateFlip(Rotate270FlipX); break;
+        case 8: source->RotateFlip(Rotate270FlipNone); break;
+        default: break;
+    }
+}
+
 }  // namespace
 
 // RAII 封装系统剪贴板开关，防止提前返回或异常导致剪贴板未关闭。
@@ -76,7 +123,8 @@ SizeI ImageResource::size() const {
 std::unique_ptr<Bitmap> ImageResource::cloneBitmap(Bitmap* source, const char* sizeErr, const char* memErr) {
     const UINT w = source->GetWidth();
     const UINT h = source->GetHeight();
-    if (w == 0 || h == 0 || w > 32767 || h > 32767) {
+    if (w == 0 || h == 0 || w > static_cast<UINT>(kMaxSide) || h > static_cast<UINT>(kMaxSide) ||
+        static_cast<uint64_t>(w) * h > kMaxPixels) {
         throw std::runtime_error(sizeErr);
     }
     auto copy = std::make_unique<Bitmap>(static_cast<INT>(w), static_cast<INT>(h), PixelFormat32bppPARGB);
@@ -88,12 +136,33 @@ std::unique_ptr<Bitmap> ImageResource::cloneBitmap(Bitmap* source, const char* s
     return copy;
 }
 
-void ImageResource::loadFromFile(const std::wstring& path) {
+std::shared_ptr<Bitmap> ImageResource::loadBitmapFromFile(const std::wstring& path) {
+    std::error_code ec;
+    const auto fsPath = std::filesystem::path(path);
+    if (!std::filesystem::exists(fsPath, ec) || !std::filesystem::is_regular_file(fsPath, ec)) {
+        throw std::runtime_error("无法读取图片：文件不存在");
+    }
+    const uint64_t bytes = std::filesystem::file_size(fsPath, ec);
+    if (!ec && bytes > kMaxFileBytes) {
+        throw std::runtime_error("图片文件体积超出上限（最大 48 MiB）");
+    }
+    if (!hasKnownImageSignature(path)) {
+        throw std::runtime_error("未知或不支持的图片格式（支持 PNG / JPG / BMP / GIF / TIFF）");
+    }
     std::unique_ptr<Bitmap> source(Bitmap::FromFile(path.c_str()));
     if (!source || source->GetLastStatus() != Ok) {
-        throw std::runtime_error("无法读取图片（支持 PNG / JPG / BMP / GIF）");
+        throw std::runtime_error("无法读取图片：文件已损坏或解码失败");
     }
-    bitmap_ = cloneBitmap(source.get(), "图片尺寸超出支持范围（边长 1~32767 像素）", "内存不足，无法打开该图片");
+    applyExifOrientation(source.get());
+    auto cloned = cloneBitmap(source.get(), "图片尺寸超出限制（单边 <= 32767 且总像素 <= 3200 万）",
+                              "内存不足，无法打开该图片");
+    return std::shared_ptr<Bitmap>(std::move(cloned));
+}
+
+void ImageResource::loadFromFile(const std::wstring& path) {
+    auto shared = loadBitmapFromFile(path);
+    bitmap_ = cloneBitmap(shared.get(), "图片尺寸超出限制（单边 <= 32767 且总像素 <= 3200 万）",
+                          "内存不足，无法打开该图片");
     ++revision_;
 }
 
@@ -341,7 +410,23 @@ void ImageResource::loadFromClipboard(HWND owner) {
         }
     }
 
-    loadFromFile(droppedFile);
+    try {
+        loadFromFile(droppedFile);
+    } catch (...) {
+        // 剪贴板文件导入失败时安全回退到原生 CF_BITMAP（与官方 0.14.11 行为一致）
+        ClipboardGuard fallbackGuard(owner);
+        if (fallbackGuard.isOpen()) {
+            if (HANDLE hBmp = GetClipboardData(CF_BITMAP)) {
+                std::unique_ptr<Bitmap> source(Bitmap::FromHBITMAP(static_cast<HBITMAP>(hBmp), nullptr));
+                if (source && source->GetLastStatus() == Ok) {
+                    bitmap_ = cloneBitmap(source.get(), "剪贴板图片尺寸超出支持范围", "内存不足，无法粘贴该图片");
+                    ++revision_;
+                    return;
+                }
+            }
+        }
+        throw;
+    }
 }
 
 void ImageResource::createSample(SizeI size) {
@@ -479,7 +564,40 @@ void ImageResource::saveRedactedPng(const std::wstring& path, const AnnotationDo
     saveBitmapAsPng(redacted.get(), path, "保存脱敏图片失败：");
 }
 
-void ImageResource::saveAnnotatedPreviewPng(const std::wstring& path, const AnnotationDocument& doc) const {
+std::vector<uint8_t> ImageResource::encodePngBytes(Bitmap* bmp) {
+    if (bmp == nullptr) {
+        return {};
+    }
+    CLSID png{};
+    if (!findEncoder(L"image/png", png)) {
+        return {};
+    }
+    IStream* rawStream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &rawStream)) || rawStream == nullptr) {
+        return {};
+    }
+    ComPtrStream stream(rawStream);
+    if (bmp->Save(stream.get(), &png, nullptr) != Ok) {
+        return {};
+    }
+    HGLOBAL mem = nullptr;
+    if (FAILED(GetHGlobalFromStream(stream.get(), &mem)) || mem == nullptr) {
+        return {};
+    }
+    const SIZE_T sz = GlobalSize(mem);
+    const void* ptr = GlobalLock(mem);
+    if (ptr == nullptr || sz == 0) {
+        if (ptr != nullptr) {
+            GlobalUnlock(mem);
+        }
+        return {};
+    }
+    std::vector<uint8_t> out(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
+    GlobalUnlock(mem);
+    return out;
+}
+
+std::unique_ptr<Bitmap> ImageResource::renderAnnotatedBitmap(const AnnotationDocument& doc) const {
     if (!bitmap_ || !doc.hasCanvas()) {
         throw std::runtime_error("当前没有可导出的画布");
     }
@@ -498,5 +616,10 @@ void ImageResource::saveAnnotatedPreviewPng(const std::wstring& path, const Anno
         const ViewTransform identity{1.0, 0.0, 0.0};
         doc.render(g, identity, bitmap_.get(), -1);
     }
+    return canvas;
+}
+
+void ImageResource::saveAnnotatedPreviewPng(const std::wstring& path, const AnnotationDocument& doc) const {
+    auto canvas = renderAnnotatedBitmap(doc);
     saveBitmapAsPng(canvas.get(), path, "保存预览图失败：");
 }

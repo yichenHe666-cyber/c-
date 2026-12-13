@@ -53,6 +53,8 @@ public:
     size_t count() const { return items_.size(); }
     bool empty() const { return items_.empty(); }
     bool hasMosaic() const;
+    bool hasMovedRegions() const;
+    int embeddedImageCount() const;
     Annotation* at(size_t index) const { return items_.at(index).get(); }
     Annotation* findById(int id) const;
     int indexOf(int id) const;
@@ -65,9 +67,10 @@ public:
     // 从上到下（后添加的在上层）查找命中的有几何形状的批注。
     Annotation* hitTest(PointI p, int tolerance) const;
 
-    // 按固定层级绘制全部批注：空洞 -> 框批注 -> 点批注 -> 选中项高亮。
+    // 按固定层级绘制全部批注：空洞 -> 马赛克 -> 贴图 -> 框批注 -> 箭头/画笔 -> 点批注 -> 选中项高亮。
+    // hideAnnotations 为真时保留贴图画面并隐藏其他批注及编号/选框/手柄。
     void render(Gdiplus::Graphics& g, const ViewTransform& view, Gdiplus::Bitmap* image, int selectedId = -1,
-                float dpiScale = 1.0f) const;
+                float dpiScale = 1.0f, bool hideAnnotations = false) const;
 
     // 修改通知与“未保存”标记
     void notifyChanged();

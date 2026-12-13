@@ -41,9 +41,12 @@ public:
     void select(int id);  // 不触发 onSelectionChanged，供主窗口同步列表选择
 
     void fitToWindow();
+    void toggleActualSizeAndFit();
     void zoomAt(double newScale, int screenX, int screenY);
     void zoomBy(double factor);
     double zoom() const { return view_.scale; }
+    void setHideAnnotations(bool hide);
+    bool hideAnnotations() const { return hideAnnotations_; }
     void cancelInteraction();
     // 切换图片或新建画布后清空智能选块缓存和缩放底图缓存。
     void clearSmartBlockCache();
@@ -59,12 +62,15 @@ private:
     enum class Drag {
         None,
         CreateRegion,
+        SmartPress,
         CreateArrow,
         CreateBrush,
         CreateMosaic,
         MoveAnnotation,
         MoveRegion,
         ResizeRegion,
+        ResizeEmbedded,
+        RotateEmbedded,
         Pan
     };
 
@@ -86,7 +92,8 @@ private:
     void createBrush(std::vector<PointI> points);
     void createMosaic(const RectI& rect);
     void startSelectOrExplodeDrag(PointI imgPt);
-    void updateSmartHover(int x, int y);
+    void updateSmartHover(int x, int y, bool resetLevel = true);
+    void cycleSmartCandidate(int step);
     void beginEdit(Annotation* a, Drag drag);
     void commitEdit(const wchar_t* description);
     void changeSelection(int id);
@@ -110,8 +117,12 @@ private:
     std::vector<RectI> smartBlocks_;
     bool smartBlocksReady_ = false;
     int hoverBlockIndex_ = -1;
+    std::vector<int> smartCandidates_;
+    int smartCandidatePos_ = 0;
     std::vector<int> smartSelectedIndices_;
     BlockDetector::Sensitivity smartSensitivity_ = BlockDetector::Sensitivity::Medium;
+    bool smartShiftDown_ = false;
+    bool hideAnnotations_ = false;
 
     Drag drag_ = Drag::None;
     POINT dragScreen_{};

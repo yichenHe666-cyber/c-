@@ -85,6 +85,33 @@ void ModifyAnnotationCommand::undo(AnnotationDocument& doc) {
     apply(doc, *before_);
 }
 
+// ------------------------------------------------------------------ ResetAllMovementsCommand
+
+void ResetAllMovementsCommand::execute(AnnotationDocument& doc) {
+    beforeStates_.clear();
+    for (size_t i = 0; i < doc.count(); ++i) {
+        Annotation* a = doc.at(i);
+        if (a->canResetMovement()) {
+            beforeStates_.push_back(a->clone());
+            a->resetMovement();
+        }
+    }
+    if (beforeStates_.empty()) {
+        throw DocumentError("当前没有需要复原的位移");
+    }
+    doc.notifyChanged();
+}
+
+void ResetAllMovementsCommand::undo(AnnotationDocument& doc) {
+    for (const auto& state : beforeStates_) {
+        const int idx = doc.indexOf(state->id());
+        if (idx >= 0) {
+            doc.remove(state->id());
+            doc.insert(static_cast<size_t>(idx), state->clone());
+        }
+    }
+}
+
 // ------------------------------------------------------------------ CommandHistory
 
 void CommandHistory::execute(std::unique_ptr<Command> command, AnnotationDocument& doc) {

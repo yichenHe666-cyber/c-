@@ -182,6 +182,7 @@ int CliRunner::run(const std::vector<std::wstring>& args, std::ostream& out, std
             obj.set("arrows", s.arrowCount());
             obj.set("brushes", s.brushCount());
             obj.set("mosaics", s.mosaicCount());
+            obj.set("embeddedImages", s.embeddedImageCount());
             obj.set("emptyComments", s.emptyCommentCount());
             obj.set("averageCommentLength", s.averageCommentLength());
             obj.set("coverageRatio", s.coverageRatio());

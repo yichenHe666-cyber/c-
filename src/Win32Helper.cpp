@@ -5,6 +5,8 @@
 
 #include <cstring>
 
+#include "ImageResource.h"
+
 namespace {
 
 class ClipboardLock {
@@ -83,6 +85,61 @@ bool setClipboardDropFiles(const std::vector<std::wstring>& filePaths) {
     return true;
 }
 
+bool setClipboardBytes(UINT format, const void* data, size_t bytes) {
+    if (format == 0 || data == nullptr || bytes == 0) {
+        return false;
+    }
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem == nullptr) {
+        return false;
+    }
+    void* ptr = GlobalLock(mem);
+    if (ptr == nullptr) {
+        GlobalFree(mem);
+        return false;
+    }
+    std::memcpy(ptr, data, bytes);
+    GlobalUnlock(mem);
+    if (SetClipboardData(format, mem) == nullptr) {
+        GlobalFree(mem);
+        return false;
+    }
+    return true;
+}
+
+bool setClipboardDibFromBitmap(Gdiplus::Bitmap* bitmap) {
+    const int w = static_cast<int>(bitmap->GetWidth());
+    const int h = static_cast<int>(bitmap->GetHeight());
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+    Gdiplus::BitmapData bd{};
+    const Gdiplus::Rect rect(0, 0, w, h);
+    if (bitmap->LockBits(&rect, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
+        return false;
+    }
+    const size_t rowBytes = static_cast<size_t>(w) * 4u;
+    const size_t pixelBytes = rowBytes * static_cast<size_t>(h);
+    std::vector<BYTE> dib(sizeof(BITMAPINFOHEADER) + pixelBytes);
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(bih);
+    bih.biWidth = w;
+    bih.biHeight = h;  // bottom-up DIB
+    bih.biPlanes = 1;
+    bih.biBitCount = 32;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = static_cast<DWORD>(pixelBytes);
+    std::memcpy(dib.data(), &bih, sizeof(bih));
+    const auto* srcBase = static_cast<const BYTE*>(bd.Scan0);
+    BYTE* dstBase = dib.data() + sizeof(bih);
+    for (int y = 0; y < h; ++y) {
+        const BYTE* srcRow = srcBase + static_cast<size_t>(h - 1 - y) * static_cast<size_t>(bd.Stride);
+        std::memcpy(dstBase + static_cast<size_t>(y) * rowBytes, srcRow, rowBytes);
+    }
+    bitmap->UnlockBits(&bd);
+    return setClipboardBytes(CF_DIB, dib.data(), dib.size());
+}
+
 }  // namespace
 
 bool Clipboard::copyText(HWND owner, const std::wstring& text) {
@@ -104,6 +161,21 @@ bool Clipboard::copyFeedbackBundle(HWND owner, const std::wstring& jsonText,
     const bool textOk = setClipboardUnicodeText(jsonText);
     const bool filesOk = setClipboardDropFiles(filePaths);
     return textOk && filesOk;
+}
+
+bool Clipboard::copyImage(HWND owner, Gdiplus::Bitmap* bitmap) {
+    if (bitmap == nullptr) {
+        return false;
+    }
+    const std::vector<uint8_t> png = ImageResource::encodePngBytes(bitmap);
+    ClipboardLock lock(owner);
+    if (!lock.isOpen()) {
+        return false;
+    }
+    EmptyClipboard();
+    const bool pngOk = !png.empty() && setClipboardBytes(RegisterClipboardFormatW(L"PNG"), png.data(), png.size());
+    const bool dibOk = setClipboardDibFromBitmap(bitmap);
+    return pngOk || dibOk;
 }
 
 std::wstring FileDialog::openFile(HWND owner, const wchar_t* title, const wchar_t* filter) {

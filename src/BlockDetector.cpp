@@ -304,6 +304,21 @@ const RectI* BlockDetector::hitSmallest(const std::vector<RectI>& blocks, PointI
     return best;
 }
 
+std::vector<int> BlockDetector::hitAll(const std::vector<RectI>& blocks, PointI p) {
+    std::vector<int> out;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        if (blocks[i].contains(p)) {
+            out.push_back(static_cast<int>(i));
+        }
+    }
+    std::sort(out.begin(), out.end(), [&blocks](int a, int b) {
+        const long long aa = blocks[static_cast<size_t>(a)].area();
+        const long long bb = blocks[static_cast<size_t>(b)].area();
+        return aa != bb ? aa < bb : a < b;
+    });
+    return out;
+}
+
 RectI BlockDetector::mergeRects(const std::vector<RectI>& rects) {
     bool found = false;
     RectI out;

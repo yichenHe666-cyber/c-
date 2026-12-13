@@ -183,6 +183,18 @@ std::unique_ptr<Annotation> Annotation::fromProject(const JsonValue& json, SizeI
         const int blockSize = static_cast<int>(json.numberOr("blockSize", MosaicAnnotation::kDefaultBlockSize));
         return std::make_unique<MosaicAnnotation>(id, rect, blockSize, comment);
     }
+    if (type == "embeddedImage") {
+        const RectI rect = rectFromJson(json.get("rect")).keptInside(canvas);
+        if (rect.width() < EmbeddedImageAnnotation::kMinSize || rect.height() < EmbeddedImageAnnotation::kMinSize) {
+            throw JsonError("embedded image annotation too small");
+        }
+        const std::wstring path = TextUtil::toWide(json.stringOr("path", ""));
+        const std::wstring name = TextUtil::toWide(json.stringOr("name", ""));
+        const SizeI nat(static_cast<int>(json.numberOr("naturalWidth", rect.width())),
+                        static_cast<int>(json.numberOr("naturalHeight", rect.height())));
+        const double rot = json.numberOr("rotation", 0.0);
+        return std::make_unique<EmbeddedImageAnnotation>(id, path, name, nat, rect, rot, nullptr, comment);
+    }
     throw JsonError("unknown annotation type: " + type);
 }
 
@@ -274,41 +286,129 @@ void RegionAnnotation::moveTarget(int dx, int dy, SizeI canvas) {
     target_ = target_.translated(dx, dy).keptInside(canvas);
 }
 
-void RegionAnnotation::resizeTarget(Handle handle, PointI to, SizeI canvas) {
-    const PointI p = to.clamped(SizeI(canvas.width + 1, canvas.height + 1));
-    RectI r = target_;
-    switch (handle) {
-        case Handle::TopLeft:
-            r.x1 = std::min(p.x, r.x2 - kMinSize);
-            r.y1 = std::min(p.y, r.y2 - kMinSize);
-            break;
-        case Handle::TopRight:
-            r.x2 = std::max(p.x, r.x1 + kMinSize);
-            r.y1 = std::min(p.y, r.y2 - kMinSize);
-            break;
-        case Handle::BottomRight:
-            r.x2 = std::max(p.x, r.x1 + kMinSize);
-            r.y2 = std::max(p.y, r.y1 + kMinSize);
-            break;
-        case Handle::BottomLeft:
-            r.x1 = std::min(p.x, r.x2 - kMinSize);
-            r.y2 = std::max(p.y, r.y1 + kMinSize);
-            break;
-        case Handle::None:
-            return;
-    }
-    target_ = r.keptInside(canvas);
-}
-
-RegionAnnotation::Handle RegionAnnotation::hitHandle(PointI p, int tolerance) const {
-    const PointI corners[4] = {PointI(target_.x1, target_.y1), PointI(target_.x2, target_.y1),
-                               PointI(target_.x2, target_.y2), PointI(target_.x1, target_.y2)};
-    for (int i = 0; i < 4; ++i) {
-        if (std::abs(p.x - corners[i].x) <= tolerance && std::abs(p.y - corners[i].y) <= tolerance) {
+RegionAnnotation::Handle RegionAnnotation::hitRectHandle(const RectI& rect, PointI p, int tolerance) {
+    const int mx = (rect.x1 + rect.x2) / 2;
+    const int my = (rect.y1 + rect.y2) / 2;
+    const PointI pts[8] = {
+        PointI(rect.x1, rect.y1), PointI(rect.x2, rect.y1), PointI(rect.x2, rect.y2), PointI(rect.x1, rect.y2),
+        PointI(mx, rect.y1),      PointI(rect.x2, my),      PointI(mx, rect.y2),      PointI(rect.x1, my),
+    };
+    for (int i = 0; i < 8; ++i) {
+        if (std::abs(p.x - pts[i].x) <= tolerance && std::abs(p.y - pts[i].y) <= tolerance) {
             return static_cast<Handle>(i);
         }
     }
     return Handle::None;
+}
+
+RectI RegionAnnotation::resizeRect(const RectI& base, Handle handle, PointI to, SizeI canvas, int minSize,
+                                   bool keepAspect) {
+    if (handle == Handle::None) {
+        return base;
+    }
+    const PointI p = to.clamped(SizeI(canvas.width + 1, canvas.height + 1));
+    if (!keepAspect || base.width() <= 0 || base.height() <= 0) {
+        RectI r = base;
+        switch (handle) {
+            case Handle::TopLeft:
+                r.x1 = std::min(p.x, r.x2 - minSize);
+                r.y1 = std::min(p.y, r.y2 - minSize);
+                break;
+            case Handle::TopRight:
+                r.x2 = std::max(p.x, r.x1 + minSize);
+                r.y1 = std::min(p.y, r.y2 - minSize);
+                break;
+            case Handle::BottomRight:
+                r.x2 = std::max(p.x, r.x1 + minSize);
+                r.y2 = std::max(p.y, r.y1 + minSize);
+                break;
+            case Handle::BottomLeft:
+                r.x1 = std::min(p.x, r.x2 - minSize);
+                r.y2 = std::max(p.y, r.y1 + minSize);
+                break;
+            case Handle::Top: r.y1 = std::min(p.y, r.y2 - minSize); break;
+            case Handle::Right: r.x2 = std::max(p.x, r.x1 + minSize); break;
+            case Handle::Bottom: r.y2 = std::max(p.y, r.y1 + minSize); break;
+            case Handle::Left: r.x1 = std::min(p.x, r.x2 - minSize); break;
+            case Handle::None: return base;
+        }
+        return r.keptInside(canvas);
+    }
+
+    const double w0 = static_cast<double>(base.width());
+    const double h0 = static_cast<double>(base.height());
+    const double minScale = std::max(minSize / w0, minSize / h0);
+    const bool isHorizEdge = (handle == Handle::Left || handle == Handle::Right);
+    const bool isVertEdge = (handle == Handle::Top || handle == Handle::Bottom);
+    if (isHorizEdge || isVertEdge) {
+        const double cx = (base.x1 + base.x2) / 2.0;
+        const double cy = (base.y1 + base.y2) / 2.0;
+        const double desiredW = handle == Handle::Left ? (base.x2 - p.x) : (p.x - base.x1);
+        const double desiredH = handle == Handle::Top ? (base.y2 - p.y) : (p.y - base.y1);
+        const double maxW =
+            isHorizEdge ? (handle == Handle::Left ? base.x2 : canvas.width - base.x1)
+                        : std::min(cx, canvas.width - cx) * 2.0;
+        const double maxH =
+            isVertEdge ? (handle == Handle::Top ? base.y2 : canvas.height - base.y1)
+                       : std::min(cy, canvas.height - cy) * 2.0;
+        const double maxScale = std::max(minScale, std::min(maxW / w0, maxH / h0));
+        const double rawScale = isHorizEdge ? (desiredW / w0) : (desiredH / h0);
+        const double s = std::clamp(rawScale, minScale, maxScale);
+        const int nw = std::max(minSize, static_cast<int>(std::lround(w0 * s)));
+        const int nh = std::max(minSize, static_cast<int>(std::lround(h0 * s)));
+        if (handle == Handle::Left) {
+            const int y1 = static_cast<int>(std::lround(cy - nh / 2.0));
+            return RectI(base.x2 - nw, y1, base.x2, y1 + nh).clamped(canvas);
+        }
+        if (handle == Handle::Right) {
+            const int y1 = static_cast<int>(std::lround(cy - nh / 2.0));
+            return RectI(base.x1, y1, base.x1 + nw, y1 + nh).clamped(canvas);
+        }
+        const int x1 = static_cast<int>(std::lround(cx - nw / 2.0));
+        return handle == Handle::Top ? RectI(x1, base.y2 - nh, x1 + nw, base.y2).clamped(canvas)
+                                     : RectI(x1, base.y1, x1 + nw, base.y1 + nh).clamped(canvas);
+    }
+
+    const int ax = (handle == Handle::TopLeft || handle == Handle::BottomLeft) ? base.x2 : base.x1;
+    const int ay = (handle == Handle::TopLeft || handle == Handle::TopRight) ? base.y2 : base.y1;
+    const int dirX = (handle == Handle::TopLeft || handle == Handle::BottomLeft) ? -1 : 1;
+    const int dirY = (handle == Handle::TopLeft || handle == Handle::TopRight) ? -1 : 1;
+    const double maxW = dirX < 0 ? ax : (canvas.width - ax);
+    const double maxH = dirY < 0 ? ay : (canvas.height - ay);
+    const double maxScale = std::max(minScale, std::min(maxW / w0, maxH / h0));
+    const double reqScale = std::max((dirX * (p.x - ax)) / w0, (dirY * (p.y - ay)) / h0);
+    const double s = std::clamp(reqScale, minScale, maxScale);
+    const int nw = std::max(minSize, static_cast<int>(std::lround(w0 * s)));
+    const int nh = std::max(minSize, static_cast<int>(std::lround(h0 * s)));
+    const int x1 = dirX < 0 ? ax - nw : ax;
+    const int y1 = dirY < 0 ? ay - nh : ay;
+    return RectI(x1, y1, x1 + nw, y1 + nh).clamped(canvas);
+}
+
+void RegionAnnotation::paintRectHandles(Graphics& g, const RectF& dst, Color accent, float dpiScale) {
+    SolidBrush handleFill(Color(255, 255, 255, 255));
+    Pen handlePen(accent, 1.5f * dpiScale);
+    const REAL hs = 4.0f * dpiScale;
+    const REAL hSize = 8.0f * dpiScale;
+    const REAL mx = dst.X + dst.Width * 0.5f;
+    const REAL my = dst.Y + dst.Height * 0.5f;
+    const PointF pts[8] = {
+        PointF(dst.X, dst.Y), PointF(dst.X + dst.Width, dst.Y), PointF(dst.X + dst.Width, dst.Y + dst.Height),
+        PointF(dst.X, dst.Y + dst.Height), PointF(mx, dst.Y), PointF(dst.X + dst.Width, my),
+        PointF(mx, dst.Y + dst.Height), PointF(dst.X, my),
+    };
+    for (int i = 0; i < 8; ++i) {
+        g.FillRectangle(&handleFill, pts[i].X - hs, pts[i].Y - hs, hSize, hSize);
+        g.DrawRectangle(&handlePen, pts[i].X - hs, pts[i].Y - hs, hSize, hSize);
+    }
+}
+
+void RegionAnnotation::resizeTarget(Handle handle, PointI to, SizeI canvas, bool keepAspect) {
+    target_ = resizeRect(target_, handle, to, canvas, kMinSize, keepAspect);
+}
+
+RegionAnnotation::Handle RegionAnnotation::hitHandle(PointI p, int tolerance) const {
+    return hitRectHandle(target_, p, tolerance);
 }
 
 double RegionAnnotation::scaleX() const {
@@ -378,16 +478,7 @@ void RegionAnnotation::paint(const PaintContext& ctx) const {
     ctx.g.DrawRectangle(&border, dst);
 
     if (ctx.selected) {
-        SolidBrush handleFill(Color(255, 255, 255, 255));
-        Pen handlePen(accent, 1.5f * s);
-        const REAL hs = 4.0f * s;
-        const REAL hSize = 8.0f * s;
-        const PointF corners[4] = {PointF(dst.X, dst.Y), PointF(dst.X + dst.Width, dst.Y),
-                                   PointF(dst.X + dst.Width, dst.Y + dst.Height), PointF(dst.X, dst.Y + dst.Height)};
-        for (int i = 0; i < 4; ++i) {
-            ctx.g.FillRectangle(&handleFill, corners[i].X - hs, corners[i].Y - hs, hSize, hSize);
-            ctx.g.DrawRectangle(&handlePen, corners[i].X - hs, corners[i].Y - hs, hSize, hSize);
-        }
+        paintRectHandles(ctx.g, dst, accent, s);
     }
     paintBadge(ctx.g, PointF(dst.X, dst.Y), accent, s);
 }
@@ -826,5 +917,240 @@ JsonValue MosaicAnnotation::toProject() const {
     JsonValue o = projectBase("mosaic");
     o.set("rect", rectToJson(rect_));
     o.set("blockSize", blockSize_);
+    return o;
+}
+
+// ================================================================== EmbeddedImageAnnotation
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+double round4(double v) {
+    return std::round(v * 10000.0) / 10000.0;
+}
+
+}  // namespace
+
+EmbeddedImageAnnotation::EmbeddedImageAnnotation(int id, std::wstring imagePath, std::wstring name, SizeI naturalSize,
+                                                 RectI rect, double rotationDeg, std::shared_ptr<Bitmap> bitmap,
+                                                 std::wstring comment)
+    : Annotation(id, std::move(comment)),
+      imagePath_(std::move(imagePath)),
+      name_(name.empty() ? FileUtil::fileName(imagePath_) : std::move(name)),
+      naturalSize_(naturalSize),
+      rect_(rect),
+      rotationDeg_(normalizeRotation(rotationDeg)),
+      bitmap_(std::move(bitmap)) {}
+
+double EmbeddedImageAnnotation::normalizeRotation(double deg) {
+    double a = std::fmod(deg, 360.0);
+    if (a <= -180.0) {
+        a += 360.0;
+    } else if (a > 180.0) {
+        a -= 360.0;
+    }
+    a = std::round(a * 100.0) / 100.0;
+    return std::abs(a) < 0.01 ? 0.0 : a;
+}
+
+void EmbeddedImageAnnotation::setRotationDeg(double deg, bool snap15) {
+    if (snap15) {
+        deg = std::round(deg / 15.0) * 15.0;
+    }
+    rotationDeg_ = normalizeRotation(deg);
+}
+
+void EmbeddedImageAnnotation::resize(RegionAnnotation::Handle handle, PointI to, SizeI canvas, bool keepAspect) {
+    const PointI localTo = mapPointToLocal(to);
+    rect_ = RegionAnnotation::resizeRect(rect_, handle, localTo, canvas, kMinSize, keepAspect);
+}
+
+PointI EmbeddedImageAnnotation::mapPointToLocal(PointI p) const {
+    if (std::abs(rotationDeg_) < 0.01) {
+        return p;
+    }
+    const double cx = (rect_.x1 + rect_.x2) / 2.0;
+    const double cy = (rect_.y1 + rect_.y2) / 2.0;
+    const double rad = -rotationDeg_ * kPi / 180.0;
+    const double dx = p.x - cx;
+    const double dy = p.y - cy;
+    const double c = std::cos(rad);
+    const double s = std::sin(rad);
+    return PointI(static_cast<int>(std::lround(cx + dx * c - dy * s)),
+                  static_cast<int>(std::lround(cy + dx * s + dy * c)));
+}
+
+PointI EmbeddedImageAnnotation::mapLocalToCanvas(double lx, double ly) const {
+    if (std::abs(rotationDeg_) < 0.01) {
+        return PointI(static_cast<int>(std::lround(lx)), static_cast<int>(std::lround(ly)));
+    }
+    const double cx = (rect_.x1 + rect_.x2) / 2.0;
+    const double cy = (rect_.y1 + rect_.y2) / 2.0;
+    const double rad = rotationDeg_ * kPi / 180.0;
+    const double dx = lx - cx;
+    const double dy = ly - cy;
+    const double c = std::cos(rad);
+    const double s = std::sin(rad);
+    return PointI(static_cast<int>(std::lround(cx + dx * c - dy * s)),
+                  static_cast<int>(std::lround(cy + dx * s + dy * c)));
+}
+
+PointI EmbeddedImageAnnotation::rotateHandlePos(double viewScale, float dpiScale) const {
+    const double offset = 24.0 * dpiScale / std::max(0.05, viewScale);
+    return mapLocalToCanvas((rect_.x1 + rect_.x2) / 2.0, rect_.y1 - offset);
+}
+
+RegionAnnotation::Handle EmbeddedImageAnnotation::hitHandle(PointI p, int tolerance) const {
+    return RegionAnnotation::hitRectHandle(rect_, mapPointToLocal(p), tolerance);
+}
+
+bool EmbeddedImageAnnotation::hitRotateHandle(PointI p, int tolerance, double viewScale, float dpiScale) const {
+    const PointI h = rotateHandlePos(viewScale, dpiScale);
+    const long long dx = p.x - h.x;
+    const long long dy = p.y - h.y;
+    const long long r = std::max(tolerance + 4, static_cast<int>(std::ceil(8.0 * dpiScale / std::max(0.05, viewScale))));
+    return dx * dx + dy * dy <= r * r;
+}
+
+std::wstring EmbeddedImageAnnotation::detailText() const {
+    std::wostringstream oss;
+    oss << L"#" << number() << L"  " << kindLabel() << L"  " << (name_.empty() ? L"未命名图片" : name_) << L"\r\n"
+        << rect_.width() << L"×" << rect_.height() << L"（原图 " << naturalSize_.width << L"×" << naturalSize_.height
+        << L"）";
+    if (std::abs(rotationDeg_) >= 0.01) {
+        oss << L"  旋转 " << std::fixed << std::setprecision(1) << rotationDeg_ << L"°";
+    }
+    return oss.str();
+}
+
+std::wstring EmbeddedImageAnnotation::summary() const {
+    std::wostringstream oss;
+    oss << L"#" << number() << L" [" << kindLabel() << L"] " << (name_.empty() ? L"图片" : name_) << L" "
+        << rect_.width() << L"×" << rect_.height();
+    if (std::abs(rotationDeg_) >= 0.01) {
+        oss << L" " << static_cast<int>(std::lround(rotationDeg_)) << L"°";
+    }
+    if (hasComment()) {
+        oss << L" · " << TextUtil::ellipsize(TextUtil::trim(comment()), 24);
+    }
+    return oss.str();
+}
+
+RectI EmbeddedImageAnnotation::bounds() const {
+    const PointI c[4] = {
+        mapLocalToCanvas(rect_.x1, rect_.y1),
+        mapLocalToCanvas(rect_.x2, rect_.y1),
+        mapLocalToCanvas(rect_.x2, rect_.y2),
+        mapLocalToCanvas(rect_.x1, rect_.y2),
+    };
+    int minX = c[0].x, maxX = c[0].x, minY = c[0].y, maxY = c[0].y;
+    for (int i = 1; i < 4; ++i) {
+        minX = std::min(minX, c[i].x);
+        maxX = std::max(maxX, c[i].x);
+        minY = std::min(minY, c[i].y);
+        maxY = std::max(maxY, c[i].y);
+    }
+    return RectI(minX, minY, maxX, maxY);
+}
+
+bool EmbeddedImageAnnotation::hitTest(PointI p, int tolerance) const {
+    return rect_.inflated(tolerance).contains(mapPointToLocal(p));
+}
+
+void EmbeddedImageAnnotation::translate(int dx, int dy, SizeI canvas) {
+    rect_ = rect_.translated(dx, dy).keptInside(canvas);
+}
+
+void EmbeddedImageAnnotation::paint(const PaintContext& ctx) const {
+    const RectF dst = ctx.view.toScreen(rect_);
+    const REAL cx = dst.X + dst.Width * 0.5f;
+    const REAL cy = dst.Y + dst.Height * 0.5f;
+    const REAL s = ctx.dpiScale;
+    const Color accent(255, 16, 185, 129);
+
+    const GraphicsState state = ctx.g.Save();
+    if (std::abs(rotationDeg_) >= 0.01) {
+        ctx.g.TranslateTransform(cx, cy);
+        ctx.g.RotateTransform(static_cast<REAL>(rotationDeg_));
+        ctx.g.TranslateTransform(-cx, -cy);
+    }
+    if (bitmap_) {
+        ctx.g.DrawImage(bitmap_.get(), dst);
+    } else {
+        SolidBrush placeholder(Color(90, 148, 163, 184));
+        ctx.g.FillRectangle(&placeholder, dst);
+    }
+    if (!ctx.hideAnnotations) {
+        Pen border(accent, (ctx.selected ? 2.5f : 1.5f) * s);
+        ctx.g.DrawRectangle(&border, dst);
+        if (ctx.selected) {
+            RegionAnnotation::paintRectHandles(ctx.g, dst, accent, s);
+            const REAL stem = 24.0f * s;
+            const REAL knobR = 5.5f * s;
+            Pen stemPen(accent, 1.5f * s);
+            ctx.g.DrawLine(&stemPen, cx, dst.Y, cx, dst.Y - stem);
+            SolidBrush knobFill(Color(255, 255, 255, 255));
+            ctx.g.FillEllipse(&knobFill, cx - knobR, dst.Y - stem - knobR, knobR * 2.0f, knobR * 2.0f);
+            ctx.g.DrawEllipse(&stemPen, cx - knobR, dst.Y - stem - knobR, knobR * 2.0f, knobR * 2.0f);
+        }
+    }
+    ctx.g.Restore(state);
+
+    if (!ctx.hideAnnotations) {
+        const PointI badgeAnchor = mapLocalToCanvas(rect_.x1, rect_.y1);
+        paintBadge(ctx.g, ctx.view.toScreen(badgeAnchor), accent, s);
+    }
+}
+
+void EmbeddedImageAnnotation::validateSelf(SizeI canvas, std::vector<ValidationIssue>& out) const {
+    if (rect_.width() < kMinSize || rect_.height() < kMinSize) {
+        out.push_back({Severity::Error, id(), L"贴图尺寸过小"});
+    }
+    if (bounds().intersected(RectI(0, 0, canvas.width, canvas.height)).isEmpty()) {
+        out.push_back({Severity::Error, id(), L"贴图完全位于画布之外"});
+    }
+}
+
+JsonValue EmbeddedImageAnnotation::toFeedback() const {
+    return toFeedback(SizeI(std::max(1, rect_.x2), std::max(1, rect_.y2)));
+}
+
+JsonValue EmbeddedImageAnnotation::toFeedback(SizeI canvas) const {
+    const double cw = std::max(1, canvas.width);
+    const double ch = std::max(1, canvas.height);
+    JsonValue o = feedbackBase("region");
+    o.set("source", rectToJson(bounds().clamped(canvas)));
+    JsonValue emb = JsonValue::object();
+    emb.set("name", TextUtil::toUtf8(name_));
+    emb.set("naturalWidth", naturalSize_.width);
+    emb.set("naturalHeight", naturalSize_.height);
+    JsonValue rel = JsonValue::object();
+    rel.set("x1", round4(rect_.x1 / cw));
+    rel.set("y1", round4(rect_.y1 / ch));
+    rel.set("x2", round4(rect_.x2 / cw));
+    rel.set("y2", round4(rect_.y2 / ch));
+    emb.set("relativeRect", rel);
+    if (!imagePath_.empty()) {
+        emb.set("sourcePath", TextUtil::toUtf8(imagePath_));
+    }
+    if (std::abs(rotationDeg_) >= 0.01) {
+        emb.set("rotation", rotationDeg_);
+    }
+    o.set("embeddedImage", emb);
+    o.set("annotations", annotationTexts(comment()));
+    return o;
+}
+
+JsonValue EmbeddedImageAnnotation::toProject() const {
+    JsonValue o = projectBase("embeddedImage");
+    o.set("path", TextUtil::toUtf8(imagePath_));
+    o.set("name", TextUtil::toUtf8(name_));
+    o.set("naturalWidth", naturalSize_.width);
+    o.set("naturalHeight", naturalSize_.height);
+    o.set("rect", rectToJson(rect_));
+    if (std::abs(rotationDeg_) >= 0.01) {
+        o.set("rotation", rotationDeg_);
+    }
     return o;
 }

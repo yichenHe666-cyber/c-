@@ -17,6 +17,7 @@ public:
     int arrowCount() const { return arrows_; }
     int brushCount() const { return brushes_; }
     int mosaicCount() const { return mosaics_; }
+    int embeddedImageCount() const { return embeddedImages_; }
     int emptyCommentCount() const { return emptyComments_; }
     double averageCommentLength() const { return avgCommentLength_; }
     // 所有框（源区域）的并集占画布面积的比例，重叠部分只算一次。
@@ -44,6 +45,7 @@ private:
     int arrows_ = 0;
     int brushes_ = 0;
     int mosaics_ = 0;
+    int embeddedImages_ = 0;
     int emptyComments_ = 0;
     double avgCommentLength_ = 0.0;
     double coverage_ = 0.0;

@@ -49,8 +49,16 @@ std::string ProjectSerializer::saveSnapshot(const AnnotationDocument& doc, const
     root.set("nextId", doc.peekNextId());
 
     JsonValue list = JsonValue::array();
+    const std::wstring projDir = projectPath.empty() ? L"" : FileUtil::directoryOf(projectPath);
     for (size_t i = 0; i < doc.count(); ++i) {
-        list.push(doc.at(i)->toProject());
+        JsonValue item = doc.at(i)->toProject();
+        if (doc.at(i)->kind() == AnnotationKind::EmbeddedImage && !projDir.empty()) {
+            const auto* emb = static_cast<const EmbeddedImageAnnotation*>(doc.at(i));
+            if (!emb->imagePath().empty()) {
+                item.set("path", TextUtil::toUtf8(FileUtil::relativePath(emb->imagePath(), projDir)));
+            }
+        }
+        list.push(item);
     }
     root.set("annotations", list);
     return root.dump(2);
@@ -122,10 +130,38 @@ ProjectSerializer::LoadedProject ProjectSerializer::load(const std::string& json
         throw JsonError("批注数量超过上限");
     }
     std::set<int> ids;
+    const std::wstring projDir = FileUtil::directoryOf(projectPath);
     for (size_t i = 0; i < list.size(); ++i) {
         auto a = Annotation::fromProject(list.at(i), p.canvas);
         if (!ids.insert(a->id()).second) {
             throw JsonError("项目中存在重复的批注 ID");
+        }
+        if (a->kind() == AnnotationKind::EmbeddedImage) {
+            auto* emb = static_cast<EmbeddedImageAnnotation*>(a.get());
+            if (!emb->imagePath().empty()) {
+                const std::wstring rawPath = emb->imagePath();
+                const std::filesystem::path rawFs(rawPath);
+                std::vector<std::wstring> cands;
+                if (rawFs.is_relative() && !projDir.empty()) {
+                    cands.push_back(FileUtil::resolveRelativePath(rawPath, projDir));
+                }
+                cands.push_back(rawPath);
+                if (!projectPath.empty()) {
+                    cands.push_back(FileUtil::siblingPath(projectPath, FileUtil::fileName(rawPath)));
+                }
+                for (const std::wstring& c : cands) {
+                    if (!c.empty() && FileUtil::exists(c)) {
+                        const std::wstring resolved = std::filesystem::path(c).lexically_normal().wstring();
+                        emb->setImagePath(resolved);
+                        try {
+                            emb->setBitmap(ImageResource::loadBitmapFromFile(resolved));
+                        } catch (...) {
+                            // 贴图文件损坏时保留占位框，允许继续编辑项目
+                        }
+                        break;
+                    }
+                }
+            }
         }
         p.annotations.push_back(std::move(a));
     }
@@ -170,12 +206,12 @@ JsonValue FeedbackExporter::build(const AnnotationDocument& doc, const std::wstr
     JsonValue objects = JsonValue::array();
     for (size_t i = 0; i < doc.count(); ++i) {
         if (doc.at(i)->kind() == AnnotationKind::Global) {
-            objects.push(doc.at(i)->toFeedback());
+            objects.push(doc.at(i)->toFeedback(doc.canvas()));
         }
     }
     for (size_t i = 0; i < doc.count(); ++i) {
         if (doc.at(i)->kind() != AnnotationKind::Global) {
-            objects.push(doc.at(i)->toFeedback());
+            objects.push(doc.at(i)->toFeedback(doc.canvas()));
         }
     }
     root.set("objects", objects);

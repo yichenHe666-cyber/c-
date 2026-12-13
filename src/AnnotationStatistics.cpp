@@ -27,6 +27,8 @@ AnnotationStatistics::AnnotationStatistics(const AnnotationDocument& doc) {
             ++brushes_;
         } else if (a->kind() == AnnotationKind::Mosaic) {
             ++mosaics_;
+        } else if (a->kind() == AnnotationKind::EmbeddedImage) {
+            ++embeddedImages_;
         }
 
         if (a->isMoved()) {
@@ -37,7 +39,7 @@ AnnotationStatistics::AnnotationStatistics(const AnnotationDocument& doc) {
         if (a->hasComment()) {
             totalChars += TextUtil::trim(a->comment()).size();
             ++commented;
-        } else {
+        } else if (a->kind() != AnnotationKind::EmbeddedImage && a->kind() != AnnotationKind::Mosaic) {
             ++emptyComments_;
         }
     }
@@ -110,8 +112,9 @@ std::wstring AnnotationStatistics::format() const {
     oss << std::fixed;
     oss << L"点批注 " << points_ << L" 条，框批注 " << regions_ << L" 条（已移动 " << moved_
         << L"），全局意见 " << globals_ << L" 条";
-    if (arrows_ > 0 || brushes_ > 0 || mosaics_ > 0) {
-        oss << L"\r\n箭头 " << arrows_ << L" 条，画笔 " << brushes_ << L" 条，马赛克 " << mosaics_ << L" 处";
+    if (arrows_ > 0 || brushes_ > 0 || mosaics_ > 0 || embeddedImages_ > 0) {
+        oss << L"\r\n箭头 " << arrows_ << L" 条，画笔 " << brushes_ << L" 条，马赛克 " << mosaics_
+            << L" 处，贴图 " << embeddedImages_ << L" 张";
     }
     oss << L"\r\n未填写意见 " << emptyComments_ << L" 条，平均意见长度 " << std::setprecision(1) << avgCommentLength_
         << L" 字\r\n"

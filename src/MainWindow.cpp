@@ -70,15 +70,19 @@ bool MainWindow::createMain(HINSTANCE instance, int cmdShow) {
         {FCONTROL | FSHIFT | FVIRTKEY, 'O', ID_FILE_OPEN_PROJECT},
         {FCONTROL | FVIRTKEY, 'S', ID_FILE_SAVE_PROJECT},
         {FCONTROL | FVIRTKEY, 'E', ID_FILE_EXPORT_JSON},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'C', ID_FILE_COPY_ANNOTATED},
         {FCONTROL | FVIRTKEY, 'Z', ID_EDIT_UNDO},
         {FCONTROL | FVIRTKEY, 'Y', ID_EDIT_REDO},
         {FCONTROL | FVIRTKEY, 'G', ID_EDIT_ADD_GLOBAL},
+        {FCONTROL | FVIRTKEY, 'I', ID_EDIT_EMBED_IMAGE},
         {FVIRTKEY, VK_DELETE, ID_EDIT_DELETE},
         {FCONTROL | FVIRTKEY, VK_OEM_PLUS, ID_VIEW_ZOOM_IN},
         {FCONTROL | FVIRTKEY, VK_ADD, ID_VIEW_ZOOM_IN},
         {FCONTROL | FVIRTKEY, VK_OEM_MINUS, ID_VIEW_ZOOM_OUT},
         {FCONTROL | FVIRTKEY, VK_SUBTRACT, ID_VIEW_ZOOM_OUT},
         {FCONTROL | FVIRTKEY, '0', ID_VIEW_FIT},
+        {FCONTROL | FVIRTKEY, '1', ID_VIEW_ACTUAL_SIZE},
+        {FCONTROL | FVIRTKEY, 'H', ID_VIEW_HIDE_ANNOTATIONS},
         {FCONTROL | FVIRTKEY, VK_RETURN, ID_ACTION_SAVE_COMMENT},
         {FVIRTKEY, VK_F5, ID_ANALYZE_VALIDATE},
         {FVIRTKEY, VK_F6, ID_ANALYZE_STATS},
@@ -110,6 +114,7 @@ void MainWindow::createMenus() {
     AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_EXPORT_JSON, L"导出反馈 JSON(&E)...\tCtrl+E");
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_COPY_JSON, L"复制反馈 JSON 与图片(&C)");
+    AppendMenuW(fileMenu, MF_STRING, ID_FILE_COPY_ANNOTATED, L"复制带批注图片(&M)\tCtrl+Shift+C");
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_EXPORT_PREVIEW, L"导出批注预览图(PNG)...");
     AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(fileMenu, MF_STRING, ID_FILE_EXIT, L"退出(&X)\tAlt+F4");
@@ -119,8 +124,10 @@ void MainWindow::createMenus() {
     AppendMenuW(editMenu, MF_STRING, ID_EDIT_REDO, L"重做(&R)\tCtrl+Y");
     AppendMenuW(editMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(editMenu, MF_STRING, ID_EDIT_ADD_GLOBAL, L"添加全局意见(&G)\tCtrl+G");
+    AppendMenuW(editMenu, MF_STRING, ID_EDIT_EMBED_IMAGE, L"嵌入贴图(&I)...\tCtrl+I");
     AppendMenuW(editMenu, MF_STRING, ID_EDIT_DELETE, L"删除选中批注(&D)\tDelete");
     AppendMenuW(editMenu, MF_STRING, ID_EDIT_RESET_MOVE, L"复原大爆炸位移(&M)");
+    AppendMenuW(editMenu, MF_STRING, ID_EDIT_RESET_ALL_MOVES, L"全部复原位移(&A)");
     AppendMenuW(editMenu, MF_STRING, ID_EDIT_CLEAR_ALL, L"清空全部批注(&L)");
 
     HMENU toolMenu = CreatePopupMenu();
@@ -142,6 +149,8 @@ void MainWindow::createMenus() {
     AppendMenuW(toolMenu, MF_STRING, ID_VIEW_ZOOM_IN, L"放大(&I)\tCtrl++");
     AppendMenuW(toolMenu, MF_STRING, ID_VIEW_ZOOM_OUT, L"缩小(&O)\tCtrl+-");
     AppendMenuW(toolMenu, MF_STRING, ID_VIEW_FIT, L"适应窗口(&F)\tCtrl+0");
+    AppendMenuW(toolMenu, MF_STRING, ID_VIEW_ACTUAL_SIZE, L"原图 1:1 / 适应窗口(&1)\tCtrl+1");
+    AppendMenuW(toolMenu, MF_STRING, ID_VIEW_HIDE_ANNOTATIONS, L"隐藏批注(&H)\tCtrl+H");
 
     HMENU analyzeMenu = CreatePopupMenu();
     AppendMenuW(analyzeMenu, MF_STRING, ID_ANALYZE_VALIDATE, L"校验反馈业务规则(&V)\tF5");
@@ -939,6 +948,20 @@ void MainWindow::cmdCopyFeedbackJson() {
     }
 }
 
+void MainWindow::cmdCopyAnnotatedImage() {
+    commitCommentEdit();
+    if (!doc_.hasCanvas() || !image_.isLoaded()) {
+        showError(L"无法复制", L"当前没有打开画布");
+        return;
+    }
+    auto rendered = image_.renderAnnotatedBitmap(doc_);
+    if (Clipboard::copyImage(hwnd(), rendered.get())) {
+        setStatus(L"已复制带批注图片（无损 PNG + 位图）到剪贴板");
+    } else {
+        showError(L"复制失败", L"无法写入系统剪贴板，可改用“导出批注预览图”保存 PNG");
+    }
+}
+
 void MainWindow::cmdExportPreviewPng() {
     commitCommentEdit();
     if (!doc_.hasCanvas() || !image_.isLoaded()) {
@@ -971,6 +994,43 @@ void MainWindow::cmdAddGlobalAnnotation() {
     setStatus(L"已添加全局意见，请在右侧输入总体修改建议");
 }
 
+void MainWindow::embedImageFile(const std::wstring& path) {
+    commitCommentEdit();
+    if (!doc_.hasCanvas()) {
+        showError(L"无法嵌入贴图", L"请先打开图片或新建画布");
+        return;
+    }
+    auto bmp = ImageResource::loadBitmapFromFile(path);
+    const SizeI nat(static_cast<int>(bmp->GetWidth()), static_cast<int>(bmp->GetHeight()));
+    const SizeI canvas = doc_.canvas();
+    const double maxW = std::max(32.0, canvas.width * 0.5);
+    const double maxH = std::max(32.0, canvas.height * 0.5);
+    const double scale = std::min({1.0, maxW / std::max(1, nat.width), maxH / std::max(1, nat.height)});
+    const int w = std::max(EmbeddedImageAnnotation::kMinSize, static_cast<int>(std::lround(nat.width * scale)));
+    const int h = std::max(EmbeddedImageAnnotation::kMinSize, static_cast<int>(std::lround(nat.height * scale)));
+    const int offset = (doc_.embeddedImageCount() % 8) * 24;
+    const int x1 = (canvas.width - w) / 2 + offset;
+    const int y1 = (canvas.height - h) / 2 + offset;
+    const RectI rect = RectI(x1, y1, x1 + w, y1 + h).keptInside(canvas);
+
+    auto emb = std::make_unique<EmbeddedImageAnnotation>(doc_.allocateId(), path, FileUtil::fileName(path), nat, rect,
+                                                         0.0, std::move(bmp));
+    const int id = emb->id();
+    history_.execute(std::make_unique<AddAnnotationCommand>(std::move(emb)), doc_);
+    canvas_.select(id);
+    syncSelectionPanel();
+    selectListById(id);
+    setStatus(L"已嵌入贴图：" + FileUtil::fileName(path) + L"（拖动 8 向手柄缩放，顶部圆点旋转，说明可留空）");
+}
+
+void MainWindow::cmdEmbedImage() {
+    const std::wstring path = FileDialog::openFile(
+        hwnd(), L"嵌入贴图", L"图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff\0所有文件 (*.*)\0*.*\0");
+    if (!path.empty()) {
+        embedImageFile(path);
+    }
+}
+
 void MainWindow::cmdDeleteSelected() {
     commitCommentEdit();
     const int id = canvas_.selectedId();
@@ -994,6 +1054,24 @@ void MainWindow::cmdResetMovement() {
     history_.record(std::make_unique<ModifyAnnotationCommand>(std::move(before), sel->clone(), L"复原大爆炸位移"));
     doc_.notifyChanged();
     setStatus(L"已复原框批注到原始位置");
+}
+
+void MainWindow::cmdResetAllMovements() {
+    commitCommentEdit();
+    if (!doc_.hasMovedRegions()) {
+        setStatus(L"当前没有需要复原的大爆炸位移");
+        return;
+    }
+    history_.execute(std::make_unique<ResetAllMovementsCommand>(), doc_);
+    setStatus(L"已全部复原大爆炸位移（Ctrl+Z 可撤销）");
+}
+
+void MainWindow::cmdToggleHideAnnotations() {
+    const bool next = !canvas_.hideAnnotations();
+    canvas_.setHideAnnotations(next);
+    if (menuBar_ != nullptr) {
+        CheckMenuItem(menuBar_, ID_VIEW_HIDE_ANNOTATIONS, MF_BYCOMMAND | (next ? MF_CHECKED : MF_UNCHECKED));
+    }
 }
 
 void MainWindow::cmdClearAll() {
@@ -1032,17 +1110,14 @@ void MainWindow::cmdShowStats() {
 void MainWindow::cmdShowUsage() {
     const wchar_t* text =
         L"EditHere Lite (C++ 原生桌面版) 操作指南：\r\n\r\n"
-        L"1. 打开图片(Ctrl+O)、区域截图(Alt+Shift+2)、从剪贴板粘贴(Ctrl+V)、拖入图片，或新建示例画布(Ctrl+N)。\r\n"
+        L"1. 打开图片(Ctrl+O)、区域截图(Alt+Shift+2)、粘贴图片(Ctrl+V)、拖入图片（按住 Ctrl 拖入可作为贴图嵌入）。\r\n"
         L"2. 选择工具模式：\r\n"
-        L"   [1] 选择：选中批注、拖动移动、拖拽空白处平移画布，方向键微调（Shift+方向键 10px）。\r\n"
-        L"   [2] 点批注：单击图中位置添加指向点。\r\n"
-        L"   [3] 框批注：按住左键拖出矩形区域。\r\n"
-        L"   [4] 智能选块：移动鼠标识别控件，单击框选；Shift+单击多选后按 Enter（或松开 Shift 单击）合并。\r\n"
-        L"   [5] 大爆炸：拖动框批注改变目标位置或拖动四角缩放，示意期望布局。\r\n"
-        L"   [6] 箭头：拖拽绘制指向箭头；[7] 画笔：自由手绘；[8] 马赛克：敏感信息打码（导出时脱敏）。\r\n"
-        L"3. 在右侧填写修改意见（切换批注或 Ctrl+Enter 自动保存），支持全局意见(Ctrl+G)。\r\n"
-        L"4. 缩放视图：Ctrl+滚轮、Ctrl++ / Ctrl+- / Ctrl+0 适应窗口；按住空格或中键拖拽平移。\r\n"
-        L"5. 规则校验(F5)、统计报告(F6)、导出 feedback-minimal-4 JSON(Ctrl+E) 或保存 .ehproj 项目(Ctrl+S)。";
+        L"   [1] 选择：移动批注/贴图、8 向手柄缩放（Shift 等比缩放）、贴图顶部圆点旋转（Shift 按 15° 吸附）。\r\n"
+        L"   [2] 点批注；[3] 框批注；[4] 智能选块（滚轮切换嵌套候选、单击选块、拖动直接拉子框、Shift 多选）。\r\n"
+        L"   [5] 大爆炸（重叠优先小组件，支持全部复原位移）；[6] 箭头；[7] 画笔；[8] 马赛克。\r\n"
+        L"3. 支持嵌入贴图(Ctrl+I，最多 32 张，说明可留空) 与隐藏批注(Ctrl+H，保留贴图画面)。\r\n"
+        L"4. 缩放视图：Ctrl+滚轮、Ctrl++ / - / 0 适应、Ctrl+1 切换原图 1:1；空格或中键拖拽平移。\r\n"
+        L"5. 规则校验(F5)、统计(F6)、复制带批注图片(Ctrl+Shift+C)、导出 feedback-minimal-4 JSON(Ctrl+E) 或保存 .ehproj(Ctrl+S)。";
     MessageBoxW(hwnd(), text, L"操作指南", MB_OK | MB_ICONINFORMATION);
 }
 
@@ -1114,6 +1189,7 @@ void MainWindow::onCommand(WORD id, WORD notifyCode) {
         case ID_FILE_SAVE_PROJECT_AS: cmdSaveProject(true); break;
         case ID_FILE_EXPORT_JSON: cmdExportFeedbackJson(); break;
         case ID_FILE_COPY_JSON: cmdCopyFeedbackJson(); break;
+        case ID_FILE_COPY_ANNOTATED: cmdCopyAnnotatedImage(); break;
         case ID_FILE_EXPORT_PREVIEW: cmdExportPreviewPng(); break;
         case ID_FILE_EXIT: PostMessageW(hwnd(), WM_CLOSE, 0, 0); break;
 
@@ -1131,8 +1207,10 @@ void MainWindow::onCommand(WORD id, WORD notifyCode) {
             break;
         case ID_EDIT_DELETE: cmdDeleteSelected(); break;
         case ID_EDIT_RESET_MOVE: cmdResetMovement(); break;
+        case ID_EDIT_RESET_ALL_MOVES: cmdResetAllMovements(); break;
         case ID_EDIT_CLEAR_ALL: cmdClearAll(); break;
         case ID_EDIT_ADD_GLOBAL: cmdAddGlobalAnnotation(); break;
+        case ID_EDIT_EMBED_IMAGE: cmdEmbedImage(); break;
 
         case ID_TOOL_SELECT: setTool(Tool::Select); break;
         case ID_TOOL_POINT: setTool(Tool::Point); break;
@@ -1168,6 +1246,11 @@ void MainWindow::onCommand(WORD id, WORD notifyCode) {
             canvas_.fitToWindow();
             updateTitleAndStatus();
             break;
+        case ID_VIEW_ACTUAL_SIZE:
+            canvas_.toggleActualSizeAndFit();
+            updateTitleAndStatus();
+            break;
+        case ID_VIEW_HIDE_ANNOTATIONS: cmdToggleHideAnnotations(); break;
 
         case ID_ANALYZE_VALIDATE: cmdValidate(); break;
         case ID_ANALYZE_STATS: cmdShowStats(); break;
@@ -1180,16 +1263,27 @@ void MainWindow::onCommand(WORD id, WORD notifyCode) {
 
 void MainWindow::onDropFiles(HDROP drop) {
     const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-    std::wstring path;
-    if (count > 0) {
-        const UINT len = DragQueryFileW(drop, 0, nullptr, 0);
-        path.resize(len);
-        DragQueryFileW(drop, 0, path.data(), len + 1);
+    std::vector<std::wstring> paths;
+    for (UINT i = 0; i < count; ++i) {
+        const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+        if (len > 0) {
+            std::wstring p(len, L'\0');
+            DragQueryFileW(drop, i, p.data(), len + 1);
+            paths.push_back(std::move(p));
+        }
     }
     DragFinish(drop);
-    if (!path.empty()) {
-        openFileByPath(path);
+    if (paths.empty()) {
+        return;
     }
+    const bool embedMode = doc_.hasCanvas() && ((GetKeyState(VK_CONTROL) & 0x8000) != 0);
+    if (embedMode) {
+        for (const std::wstring& p : paths) {
+            embedImageFile(p);
+        }
+        return;
+    }
+    openFileByPath(paths[0]);
 }
 
 LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {

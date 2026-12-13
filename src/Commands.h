@@ -73,6 +73,17 @@ private:
     std::wstring description_;
 };
 
+// 全部复原所有大爆炸位移（单步可撤销）。
+class ResetAllMovementsCommand : public Command {
+public:
+    void execute(AnnotationDocument& doc) override;
+    void undo(AnnotationDocument& doc) override;
+    std::wstring description() const override { return L"全部复原位移"; }
+
+private:
+    std::vector<std::unique_ptr<Annotation>> beforeStates_;
+};
+
 class CommandHistory {
 public:
     static constexpr size_t kMaxDepth = 300;  // 限制历史深度，长时间操作内存不会无限增长

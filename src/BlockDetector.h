@@ -20,6 +20,8 @@ public:
 
     // 返回包含点 p 的最小候选区块；若无命中则返回 nullptr。
     static const RectI* hitSmallest(const std::vector<RectI>& blocks, PointI p);
+    // 返回包含点 p 的全部候选区块索引（按面积从小到大排序，用于滚轮切换嵌套层级）。
+    static std::vector<int> hitAll(const std::vector<RectI>& blocks, PointI p);
     // 计算多个候选框的外接合并矩形（用于 Shift 多选合并）。
     static RectI mergeRects(const std::vector<RectI>& rects);
 

@@ -76,6 +76,10 @@ void AnnotationDocument::insert(size_t index, std::unique_ptr<Annotation> annota
     if (findById(annotation->id()) != nullptr) {
         throw DocumentError("批注 ID 重复");
     }
+    if (annotation->kind() == AnnotationKind::EmbeddedImage &&
+        embeddedImageCount() >= EmbeddedImageAnnotation::kMaxPerDocument) {
+        throw DocumentError("每页最多嵌入 32 张贴图");
+    }
     if (annotation->id() >= nextId_) {
         nextId_ = annotation->id() + 1;
     }
@@ -111,27 +115,69 @@ bool AnnotationDocument::hasMosaic() const {
     return false;
 }
 
+bool AnnotationDocument::hasMovedRegions() const {
+    for (size_t i = 0; i < items_.size(); ++i) {
+        if (items_[i]->canResetMovement()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int AnnotationDocument::embeddedImageCount() const {
+    int count = 0;
+    for (size_t i = 0; i < items_.size(); ++i) {
+        if (items_[i]->kind() == AnnotationKind::EmbeddedImage) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 Annotation* AnnotationDocument::hitTest(PointI p, int tolerance) const {
-    // 命中优先级：点批注 -> 箭头/画笔 -> 框批注/马赛克（同层按后添加优先）。
-    const AnnotationKind tiers[3][2] = {
+    // 命中优先级：点批注 -> 箭头/画笔 -> 框批注/贴图/马赛克（重叠框优先点选面积更小的组件）。
+    const AnnotationKind topTiers[2][2] = {
         {AnnotationKind::Point, AnnotationKind::Point},
         {AnnotationKind::Arrow, AnnotationKind::Brush},
-        {AnnotationKind::Region, AnnotationKind::Mosaic},
     };
-    for (int t = 0; t < 3; ++t) {
+    for (int t = 0; t < 2; ++t) {
         for (int i = static_cast<int>(items_.size()) - 1; i >= 0; --i) {
             Annotation* a = items_[static_cast<size_t>(i)].get();
-            if ((a->kind() == tiers[t][0] || a->kind() == tiers[t][1]) && a->hitTest(p, tolerance)) {
+            if ((a->kind() == topTiers[t][0] || a->kind() == topTiers[t][1]) && a->hitTest(p, tolerance)) {
                 return a;
             }
         }
     }
-    return nullptr;
+    Annotation* bestAreaHit = nullptr;
+    long long bestArea = 0;
+    for (int i = static_cast<int>(items_.size()) - 1; i >= 0; --i) {
+        Annotation* a = items_[static_cast<size_t>(i)].get();
+        const AnnotationKind k = a->kind();
+        if ((k == AnnotationKind::Region || k == AnnotationKind::EmbeddedImage || k == AnnotationKind::Mosaic) &&
+            a->hitTest(p, tolerance)) {
+            const long long area = a->bounds().area();
+            if (bestAreaHit == nullptr || area < bestArea) {
+                bestAreaHit = a;
+                bestArea = area;
+            }
+        }
+    }
+    return bestAreaHit;
 }
 
 void AnnotationDocument::render(Gdiplus::Graphics& g, const ViewTransform& view, Gdiplus::Bitmap* image,
-                                int selectedId, float dpiScale) const {
-    const PaintContext normalCtx{g, view, image, false, dpiScale};
+                                int selectedId, float dpiScale, bool hideAnnotations) const {
+    if (hideAnnotations) {
+        const PaintContext hiddenCtx{g, view, image, false, dpiScale, true};
+        for (size_t i = 0; i < items_.size(); ++i) {
+            if (items_[i]->kind() == AnnotationKind::EmbeddedImage) {
+                items_[i]->paint(hiddenCtx);
+            }
+        }
+        return;
+    }
+
+    const PaintContext normalCtx{g, view, image, false, dpiScale, false};
 
     // 第一遍：大爆炸留下的空洞
     for (size_t i = 0; i < items_.size(); ++i) {
@@ -144,30 +190,37 @@ void AnnotationDocument::render(Gdiplus::Graphics& g, const ViewTransform& view,
             a->paint(normalCtx);
         }
     }
-    // 第三遍：框批注
+    // 第三遍：贴图批注
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const Annotation* a = items_[i].get();
+        if (a->kind() == AnnotationKind::EmbeddedImage && a->id() != selectedId) {
+            a->paint(normalCtx);
+        }
+    }
+    // 第四遍：框批注
     for (size_t i = 0; i < items_.size(); ++i) {
         const Annotation* a = items_[i].get();
         if (a->kind() == AnnotationKind::Region && a->id() != selectedId) {
             a->paint(normalCtx);
         }
     }
-    // 第四遍：箭头与画笔
+    // 第五遍：箭头与画笔
     for (size_t i = 0; i < items_.size(); ++i) {
         const Annotation* a = items_[i].get();
         if ((a->kind() == AnnotationKind::Arrow || a->kind() == AnnotationKind::Brush) && a->id() != selectedId) {
             a->paint(normalCtx);
         }
     }
-    // 第五遍：点批注（总在最上层）
+    // 第六遍：点批注（总在最上层）
     for (size_t i = 0; i < items_.size(); ++i) {
         const Annotation* a = items_[i].get();
         if (a->kind() == AnnotationKind::Point && a->id() != selectedId) {
             a->paint(normalCtx);
         }
     }
-    // 第六遍：选中项最后绘制
+    // 第七遍：选中项最后绘制
     if (const Annotation* sel = findById(selectedId)) {
-        const PaintContext selectedCtx{g, view, image, true, dpiScale};
+        const PaintContext selectedCtx{g, view, image, true, dpiScale, false};
         sel->paint(selectedCtx);
     }
 }

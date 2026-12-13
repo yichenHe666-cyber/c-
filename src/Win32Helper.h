@@ -12,6 +12,8 @@ public:
     // 同时向剪贴板写入文本（CF_UNICODETEXT）和配套文件列表（CF_HDROP），方便粘贴到文本或 AI 对话框。
     static bool copyFeedbackBundle(HWND owner, const std::wstring& jsonText,
                                    const std::vector<std::wstring>& filePaths);
+    // 向剪贴板写入无损 PNG 与原生 CF_DIB 位图（用于“复制带批注图片”）。
+    static bool copyImage(HWND owner, Gdiplus::Bitmap* bitmap);
 };
 
 class FileDialog {
